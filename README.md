@@ -1,7 +1,16 @@
-# safi-image
 
-Image editing for Node and Bun, written entirely in TypeScript.
-No native binaries, no postinstall compile step, no prebuilt platform packages.
+<p align="center">
+  <img alt="header" src="https://shieldcn.dev/header/glow.svg?title=safi-image&amp;subtitle=Pure+TypeScript+image+editing+for+Node+and+Bun.+PNG%2C+JPEG%2C+WebP%2C+GIF%2C+BMP%2C+TIFF.+No+native+binaries.+23+KB+core.%0A&amp;mode=dark" />
+</p>
+
+<p align="center">
+  <a href="https://www.npmjs.com/package/safi-image"><img alt="badge" src="https://shieldcn.dev/npm/safi-image.svg" /></a>
+  <a href="https://github.com/Abdulkader-Safi/safi-image"><img alt="badge" src="https://shieldcn.dev/github/Abdulkader-Safi/safi-image/stars.svg" /></a>
+</p>
+
+## Overview
+
+Image editing for Node and Bun, written entirely in TypeScript. No native binaries, no postinstall compile step, no prebuilt platform packages.
 
 ## What it does
 
@@ -31,21 +40,6 @@ Same editing capability, at a fraction of the size, is the whole point. The budg
 | The ImageMagick bundle being replaced      | 7 MB         |                |
 
 If the core misses 150 KB, the premise is in trouble. `npm run check:size` measures it, and CI fails the build over budget.
-
-## Status
-
-**Every feature is built.** All six formats read and write, the transforms and the pipeline
-are done, and the core is **23.2 KB min+gzip** — 15.5% of the 150 KB budget, against the 7 MB
-it replaces. 558 tests, plus a Bun parity check and a size gate, on every PR.
-
-`features/index.md` is the plan: one file per feature, ordered by milestone. Every box is
-ticked; the handful of open sub-items under them are recorded gaps, not surprises.
-
-**[Full documentation is in the wiki](https://github.com/Abdulkader-Safi/safi-image/wiki)** —
-[Getting Started](https://github.com/Abdulkader-Safi/safi-image/wiki/Getting-Started),
-[API Reference](https://github.com/Abdulkader-Safi/safi-image/wiki/API-Reference),
-[Formats](https://github.com/Abdulkader-Safi/safi-image/wiki/Formats),
-[Previews and Performance](https://github.com/Abdulkader-Safi/safi-image/wiki/Previews-and-Performance).
 
 ## Install
 
@@ -243,6 +237,6 @@ No browser build, though the core wouldn't change and the `src/core` boundary ex
 
 Each of those has a file in `features/` recording what would bring it back.
 
-## Licence
-
-MIT.
+<p align="center">
+  <img alt="chart" src="https://shieldcn.dev/chart/npm/safi-image.svg?days=30&amp;icon=typescript" />
+</p>
