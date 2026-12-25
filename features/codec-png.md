@@ -13,7 +13,7 @@ without a JPEG's lossy noise in the way.
 
 1. Check the 8-byte signature.
 2. Walk chunks: length, type, data, CRC. We care about `IHDR`, `PLTE`, `tRNS`, `IDAT`,
-   `IEND`. Everything else (`gAMA`, `pHYs`, `tEXt`, `iCCP`, …) is skipped — it is metadata
+   `IEND`. Everything else (`gAMA`, `pHYs`, `tEXt`, …) is skipped — it is metadata
    and we do not preserve metadata.
 3. From `IHDR`: width, height, bit depth, colour type, interlace. **Run the size guard
    here**, before allocating.

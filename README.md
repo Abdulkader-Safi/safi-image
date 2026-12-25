@@ -1,6 +1,6 @@
 
 <p align="center">
-  <img alt="header" src="https://shieldcn.dev/header/glow.svg?title=safi-image&amp;subtitle=Pure+TypeScript+image+editing+for+Node+and+Bun.+PNG%2C+JPEG%2C+WebP%2C+GIF%2C+BMP%2C+TIFF.+No+native+binaries.+23+KB+core.%0A&amp;mode=dark" />
+  <img alt="header" src="https://shieldcn.dev/header/glow.svg?title=safi-image&amp;subtitle=Pure+TypeScript+image+editing+for+Node+and+Bun.+PNG%2C+JPEG%2C+WebP%2C+GIF%2C+BMP%2C+TIFF.+No+native+binaries.+27+KB+core.%0A&amp;mode=dark" />
 </p>
 
 <p align="center">
@@ -21,6 +21,8 @@ Decode an image to a pixel buffer, transform it, encode it back:
   steps.
 - **Format conversion and quality control**, plus metadata stripping (EXIF, GPS, colour
   profiles).
+- **Correct colours from tagged images.** Display P3, Adobe RGB and other RGB profiles are
+  converted to sRGB on decode.
 
 PNG, JPEG, GIF, BMP and TIFF are pure TypeScript and always loaded. WebP is a libwebp WASM
 module that loads on first use, so you only pay for it if you touch a WebP file.
