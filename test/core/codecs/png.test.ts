@@ -653,3 +653,32 @@ test('encoded output is meaningfully compressed', () => {
     `expected heavy compression, got ${bytes.length} bytes from ${src.data.length}`,
   );
 });
+
+// --- tRNS as a colour key -------------------------------------------------------------
+
+const alphas = (bytes: Uint8Array): number[] => Array.from(decodePng(bytes).data).filter((_, i) => i % 4 === 3);
+
+test('a truecolour tRNS makes exactly that colour transparent', () => {
+  const bytes = png({
+    width: 2, height: 1, bitDepth: 8, colourType: ColourType.Truecolour,
+    extra: [chunk('tRNS', new Uint8Array([0, 0, 0, 0, 0, 255]))],
+    scanlines: unfilteredScanlines([[0, 0, 255, 0, 1, 255]]),
+  });
+  assert.deepEqual(alphas(bytes), [0, 255]);
+});
+
+test('a greyscale tRNS is compared at full depth', () => {
+  const sixteen = png({
+    width: 2, height: 1, bitDepth: 16, colourType: ColourType.Greyscale,
+    extra: [chunk('tRNS', new Uint8Array([0x12, 0x34]))],
+    scanlines: unfilteredScanlines([[0x12, 0x34, 0x12, 0x35]]),
+  });
+  assert.deepEqual(alphas(sixteen), [0, 255], 'same high byte, different sample');
+
+  const two = png({
+    width: 4, height: 1, bitDepth: 2, colourType: ColourType.Greyscale,
+    extra: [chunk('tRNS', new Uint8Array([0, 2]))],
+    scanlines: unfilteredScanlines([[0b00_01_10_11]]),
+  });
+  assert.deepEqual(alphas(two), [255, 255, 0, 255]);
+});

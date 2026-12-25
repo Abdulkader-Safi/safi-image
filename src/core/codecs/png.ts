@@ -451,11 +451,14 @@ function toRgba(
     return image;
   }
 
+  const key = colourType === ColourType.Palette ? undefined : readColourKey(alpha, channels);
+
   for (let y = 0; y < height; y++) {
     const row = y * stride;
 
     for (let x = 0; x < width; x++) {
       const out = (y * width + x) * 4;
+      const opacity = key !== undefined && matchesKey(raw, row, x, bitDepth, key) ? 0 : 255;
 
       if (bitDepth < 8) {
         // Only greyscale and palette reach here: one channel, sub-byte.
@@ -464,7 +467,7 @@ function toRgba(
           writePalette(image.data, out, value, palette!, alpha);
         } else {
           const grey = Math.round(value * scale);
-          image.data.set([grey, grey, grey, 255], out);
+          image.data.set([grey, grey, grey, opacity], out);
         }
         continue;
       }
@@ -473,7 +476,7 @@ function toRgba(
       switch (colourType) {
         case ColourType.Greyscale: {
           const grey = raw[at]!;
-          image.data.set([grey, grey, grey, 255], out);
+          image.data.set([grey, grey, grey, opacity], out);
           break;
         }
         case ColourType.GreyscaleAlpha: {
@@ -482,7 +485,7 @@ function toRgba(
           break;
         }
         case ColourType.Truecolour:
-          image.data.set([raw[at]!, raw[at + step]!, raw[at + 2 * step]!, 255], out);
+          image.data.set([raw[at]!, raw[at + step]!, raw[at + 2 * step]!, opacity], out);
           break;
         case ColourType.TruecolourAlpha:
           image.data.set(
@@ -500,6 +503,27 @@ function toRgba(
   }
 
   return image;
+}
+
+/**
+ * tRNS on a greyscale or truecolour PNG names one colour that is fully transparent, as a
+ * 16-bit value per channel whatever the bit depth.
+ */
+function readColourKey(trns: Uint8Array | undefined, channels: number): number[] | undefined {
+  // Colour types with real alpha must not carry a tRNS. Ignore one that does.
+  if (trns === undefined || (channels !== 1 && channels !== 3) || trns.length < channels * 2) return undefined;
+  return Array.from({ length: channels }, (_, c) => (trns[c * 2]! << 8) | trns[c * 2 + 1]!);
+}
+
+/** Compared at the stored depth: two 16-bit greys can share a high byte and differ. */
+function matchesKey(raw: Uint8Array, row: number, x: number, bitDepth: number, key: number[]): boolean {
+  if (bitDepth < 8) return readBits(raw, row, x, bitDepth) === key[0];
+  for (let c = 0; c < key.length; c++) {
+    const i = x * key.length + c;
+    const sample = bitDepth === 16 ? (raw[row + i * 2]! << 8) | raw[row + i * 2 + 1]! : raw[row + i]!;
+    if (sample !== key[c]) return false;
+  }
+  return true;
 }
 
 function writePalette(
