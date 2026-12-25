@@ -350,7 +350,11 @@ function readStrips(
         ? decompressLzw(raw, expected)
         : compression === Compression.PackBits
           ? decompressPackBits(raw, expected)
-          : raw.subarray(0, expected);
+          : predictor === 2
+            ? // A copy, because unpredict works in place and `raw` is the caller's own file.
+              // Not slice(): on a Node Buffer that still shares the memory.
+              new Uint8Array(raw.subarray(0, expected))
+            : raw.subarray(0, expected);
 
     if (strip.length < expected) {
       throw new CorruptImageError(`TIFF strip ${i} decoded ${strip.length} of ${expected} bytes.`);
@@ -358,7 +362,7 @@ function readStrips(
 
     // Horizontal differencing is per strip and per row, so it has to be undone here rather
     // than over the assembled buffer.
-    if (predictor === 2) unpredict(strip, width, rows, samplesPerPixel, bitsPerSample, bytesPerRow);
+    if (predictor === 2) unpredict(strip, width, rows, samplesPerPixel, bitsPerSample, bytesPerRow, reader);
 
     out.set(strip.subarray(0, Math.min(expected, out.length - written)), written);
     written += expected;
@@ -383,11 +387,23 @@ function unpredict(
   samplesPerPixel: number,
   bitsPerSample: number,
   bytesPerRow: number,
+  { bytes, le }: Reader,
 ): void {
+  if (bitsPerSample === 16) {
+    // Whole samples in the file's byte order, so the carry crosses from low byte to high.
+    const view = new DataView(strip.buffer, strip.byteOffset, strip.byteLength);
+    for (let row = 0; row < rows; row++) {
+      const start = row * bytesPerRow;
+      for (let i = samplesPerPixel; i < width * samplesPerPixel; i++) {
+        const left = view.getUint16(start + (i - samplesPerPixel) * 2, le);
+        view.setUint16(start + i * 2, view.getUint16(start + i * 2, le) + left, le);
+      }
+    }
+    return;
+  }
   if (bitsPerSample !== 8) {
-    // Differencing is only defined for whole samples; at other depths libtiff does not
-    // emit it, and guessing here would corrupt rather than help.
-    throw new CorruptImageError(`TIFF predictor 2 with ${bitsPerSample} bits per sample is not supported.`);
+    // Differencing is only defined for whole samples, so guessing would corrupt.
+    throw new UnsupportedFormatError(bytes, `TIFF predictor 2 with ${bitsPerSample} bits per sample is not supported.`);
   }
 
   for (let row = 0; row < rows; row++) {

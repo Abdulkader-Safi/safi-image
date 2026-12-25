@@ -23,6 +23,8 @@ const CASES: readonly (readonly [name: string, width: number, height: number, wh
   ['rgb-none', 16, 16, 'uncompressed RGB'],
   ['rgb-lzw', 16, 16, "LZW with predictor 1: TIFF's LZW is not GIF's"],
   ['rgb-lzw-pred', 32, 32, 'LZW with predictor 2, horizontal differencing'],
+  ['rgb16-lzw-pred', 16, 16, '16-bit LZW with predictor 2, what ImageMagick writes by default'],
+  ['rgb16-be-lzw-pred', 16, 16, 'the same, big-endian: the carry runs the other way'],
   ['rgb-packbits', 16, 16, 'PackBits RLE'],
   ['rgb-be', 16, 16, 'big-endian, the classic hardcoded-LE bug'],
   ['grey', 16, 16, 'greyscale, one sample per pixel'],
@@ -508,4 +510,29 @@ test('encode round-trips a range of sizes', () => {
 test('a 1x1 round-trips', () => {
   const round = decodeTiff(encodeTiff(createImage(1, 1, [200, 100, 50, 255])));
   assert.deepEqual(Array.from(round.data), [200, 100, 50, 255]);
+});
+
+test('decoding an uncompressed predictor-2 file leaves the input alone', () => {
+  // Turn a plain file into a predictor-2 one by retagging a tag we do not need.
+  const bytes = Buffer.from(tif('rgb-none'));
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const ifd = view.getUint32(4, true);
+  let patched = false;
+  for (let i = 0; i < view.getUint16(ifd, true) && !patched; i++) {
+    const entry = ifd + 2 + i * 12;
+    if (![256, 257, 258, 259, 262, 273, 277, 278, 279].includes(view.getUint16(entry, true))) {
+      view.setUint16(entry, 317, true);
+      view.setUint16(entry + 2, 3, true);
+      view.setUint32(entry + 4, 1, true);
+      view.setUint16(entry + 8, 2, true);
+      patched = true;
+    }
+  }
+  assert.ok(patched, 'the fixture has a spare tag');
+
+  const before = Uint8Array.from(bytes);
+  const first = decodeTiff(bytes);
+  assert.notDeepEqual([...first.data], [...rgba('rgb-none')], 'the predictor was applied');
+  assert.deepEqual(Uint8Array.from(bytes), before, 'input bytes untouched');
+  assert.deepEqual(decodeTiff(bytes).data, first.data);
 });
