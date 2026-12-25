@@ -186,6 +186,20 @@ export function validateSpec(spec: unknown): PipelineSpec {
   if (s['rotate'] !== undefined) {
     const angle = (s['rotate'] as Record<string, unknown> | null)?.['angle'];
     if (typeof angle !== 'number') throw new InvalidOptionError('pipeline.rotate.angle', angle, 'must be a number');
+    assertColour((s['rotate'] as Record<string, unknown>)['background'], 'pipeline.rotate.background');
+  }
+
+  if (s['flip'] !== undefined) {
+    const flip = s['flip'];
+    if (typeof flip !== 'object' || flip === null || Array.isArray(flip)) {
+      throw new InvalidOptionError('pipeline.flip', flip, 'must be an object');
+    }
+    for (const field of ['horizontal', 'vertical'] as const) {
+      const value = (flip as Record<string, unknown>)[field];
+      if (value !== undefined && typeof value !== 'boolean') {
+        throw new InvalidOptionError(`pipeline.flip.${field}`, value, 'must be a boolean');
+      }
+    }
   }
 
   // The resize stage was not validated AT ALL, which is a wider hole than the one that led
@@ -221,6 +235,7 @@ export function validateSpec(spec: unknown): PipelineSpec {
       throw new InvalidOptionError('pipeline.resize.fit', stage['fit'], `must be one of ${FITS.join(', ')}`);
     }
     if (stage['resampling'] !== undefined) assertResampling(stage['resampling'], 'pipeline.resize.resampling');
+    assertColour(stage['background'], 'pipeline.resize.background');
   }
 
   if (s['format'] !== undefined) {
@@ -234,14 +249,18 @@ export function validateSpec(spec: unknown): PipelineSpec {
     throw new InvalidOptionError('pipeline.stripMetadata', s['stripMetadata'], 'must be a boolean');
   }
 
-  // Serialises as an array and restores as an array, so the validator has to accept one
-  // back. A 3-element tuple is the classic thing to hand-write into a settings file.
-  if (s['background'] !== undefined) {
-    const bg = s['background'];
-    if (!Array.isArray(bg) || bg.length !== 4 || bg.some((v) => typeof v !== 'number')) {
-      throw new InvalidOptionError('pipeline.background', bg, 'must be an [r, g, b, a] array of four numbers');
-    }
-  }
+  assertColour(s['background'], 'pipeline.background');
 
   return s as PipelineSpec;
+}
+
+/**
+ * Serialises as an array and restores as an array, so the validator has to accept one back.
+ * A 3-element tuple is the classic thing to hand-write into a settings file.
+ */
+function assertColour(value: unknown, option: string): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.length !== 4 || value.some((v) => typeof v !== 'number')) {
+    throw new InvalidOptionError(option, value, 'must be an [r, g, b, a] array of four numbers');
+  }
 }

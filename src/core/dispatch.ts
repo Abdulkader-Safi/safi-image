@@ -17,7 +17,7 @@ import { decodeJpeg, encodeJpeg, probeJpeg, readExifOrientation, type JpegEncode
 import { decodePng, encodePng, probePng } from './codecs/png.ts';
 import { decodeTiff, encodeTiff, probeTiff, type TiffEncodeOptions } from './codecs/tiff.ts';
 import { decodeWebp, encodeWebp, preloadWebp, probeWebp, type WebpEncodeOptions } from './codecs/webp.ts';
-import { ImageTooLargeError, InvalidOptionError, SImgError, UnsupportedFormatError } from './errors.ts';
+import { CorruptImageError, ImageTooLargeError, InvalidOptionError, SImgError, UnsupportedFormatError } from './errors.ts';
 import { sniff, type Format } from './formats.ts';
 import { assertValidImage, DEFAULT_MAX_PIXELS, type RawImage } from './image.ts';
 import { flip } from './transform/flip.ts';
@@ -164,7 +164,7 @@ export function probe(bytes: Uint8Array): { width: number; height: number } {
   const codec = format === undefined ? undefined : CODECS[format];
   if (codec === undefined) throw new UnsupportedFormatError(bytes);
   // No cap: this only reads the header, and a caller may be asking in order to pick one.
-  const { width, height } = codec.probe(bytes, Infinity);
+  const { width, height } = typed(() => codec.probe(bytes, Infinity));
   // Orientations 5 to 8 are the ones that turn the image on its side.
   const sideways = format === 'jpeg' && readExifOrientation(bytes) >= 5;
   return sideways ? { width: height, height: width } : { width, height };
@@ -204,10 +204,15 @@ export async function decode(bytes: Uint8Array, opts: DecodeOptions = {}): Promi
   // attachment folder. Measured on the DECLARED size, never on the result -- a guard
   // applied after maxLongEdge shrank the image would let the hostile header through.
   const maxPixels = opts.maxPixels ?? DEFAULT_MAX_PIXELS;
-  const { width, height } = codec.probe(bytes, maxPixels);
+  const { width, height } = typed(() => codec.probe(bytes, maxPixels));
   if (width * height > maxPixels) throw new ImageTooLargeError(width, height, maxPixels);
 
-  const image = await codec.decode(bytes, opts.hintMaxLongEdge, maxPixels);
+  let image: RawImage;
+  try {
+    image = await codec.decode(bytes, opts.hintMaxLongEdge, maxPixels);
+  } catch (cause) {
+    throw asCorrupt(cause);
+  }
   // The seam assertValidImage was written for. No codec here can currently fail it --
   // each validates its own header, and a 0-width BMP throws CORRUPT_IMAGE long before
   // this line -- so it is deliberately an unreachable assertion today. It stays because
@@ -327,6 +332,22 @@ function applyOrientation(image: RawImage, orientation: number): RawImage {
       return rotate90(image, 270);
     default:
       return image;
+  }
+}
+
+/**
+ * A header can point anywhere, and reading there makes a DataView throw a RangeError. The
+ * contract is that a damaged file throws an SImgError, so the seam converts it.
+ */
+function asCorrupt(cause: unknown): SImgError {
+  return cause instanceof SImgError ? cause : new CorruptImageError(`Could not read the image: ${message(cause)}`, { cause });
+}
+
+function typed<T>(read: () => T): T {
+  try {
+    return read();
+  } catch (cause) {
+    throw asCorrupt(cause);
   }
 }
 

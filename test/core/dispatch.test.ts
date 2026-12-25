@@ -434,3 +434,25 @@ test('an image longer than 65535 is stored correctly or refused, never wrapped',
     assert.deepEqual([back.width, back.height], [2, 70000], format);
   }
 });
+
+test('a header that points outside the file is CORRUPT_IMAGE, not a RangeError', async () => {
+  const bad = read('png/rgba8.png');
+  new DataView(bad.buffer).setUint32(8, 0xfffffff0);
+  assert.throws(() => probe(bad), { name: 'CorruptImageError' });
+  await rejects(() => decode(bad), 'CORRUPT_IMAGE');
+});
+
+test('no single-byte damage or truncation escapes as an untyped error', async () => {
+  for (const name of ['png/rgba8.png', 'jpeg/s420.jpg', 'gif/basic.gif', 'bmp/rgb565.bmp', 'tiff/rgb-lzw.tif']) {
+    const clean = read(name);
+    for (let i = 0; i < Math.min(clean.length, 220); i++) {
+      const flipped = clean.slice();
+      flipped[i] = 0xff;
+      for (const bytes of [flipped, clean.slice(0, i)]) {
+        await decode(bytes, { maxPixels: 1e6 }).catch((e: unknown) => {
+          assert.ok(e instanceof SImgError, `${name} at byte ${i}: ${String(e)}`);
+        });
+      }
+    }
+  }
+});
