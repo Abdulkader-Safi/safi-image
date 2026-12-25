@@ -19,7 +19,8 @@ export interface RotateOptions {
    * Fill for the new corners. Default is transparent, and the encoder composites onto
    * the pipeline's `background` when the target format has no alpha -- one rule,
    * decided where the format is actually known. Set this to fill *now*, even on an
-   * alpha-capable format.
+   * alpha-capable format. Transparent parts of the image itself are filled too. Right
+   * angles have no corners to fill and stay an exact copy, so they ignore this.
    */
   background?: RGBA;
   /** Refuse to allocate a canvas larger than this. Default 134M pixels (512 MB). */
@@ -49,7 +50,9 @@ export function rotate(image: RawImage, angle: number, options: RotateOptions = 
   // Right angles are exact: a pure index permutation, no resampling, no growth. The
   // dispatch is what makes rotate(90).rotate(-90) return the original bytes.
   const turn = ((angle % 360) + 360) % 360;
-  if (turn % 90 === 0) return rotate90(image, angle);
+  // `turn`, not `angle`: adding 360 rounds 90.00000000000001 to 90, and rotate90 would then
+  // reject the original.
+  if (turn % 90 === 0) return rotate90(image, turn);
 
   const radians = (angle * Math.PI) / 180;
   const cos = Math.cos(radians);
@@ -66,7 +69,7 @@ export function rotate(image: RawImage, angle: number, options: RotateOptions = 
     throw new ImageTooLargeError(width, height, maxPixels);
   }
 
-  const out = createImage(width, height, background);
+  const out = createImage(width, height);
 
   const srcCx = image.width / 2;
   const srcCy = image.height / 2;
@@ -84,14 +87,14 @@ export function rotate(image: RawImage, angle: number, options: RotateOptions = 
   // four-tap lerp is where the time comes back: 261ms and 41ms after. Lanczos stays on
   // the generic path -- it is a final-output option and never runs per frame.
   if (resampling === 'bilinear') {
-    return rotateBilinear(image, out, { cos, sin, srcCx, srcCy, dstCx, dstCy, background });
+    return over(rotateBilinear(image, out, { cos, sin, srcCx, srcCy, dstCx, dstCy }), background);
   }
   if (resampling === 'nearest') {
     // Also specialised, because without it "nearest" measured SLOWER than bilinear
     // (75ms vs 40ms on a 1600px preview): it was paying the generic sampler's call and
     // weight machinery to do a rounded array read. The fast kernel being the slowest is
     // a bug of its own.
-    return rotateNearest(image, out, { cos, sin, srcCx, srcCy, dstCx, dstCy, background });
+    return over(rotateNearest(image, out, { cos, sin, srcCx, srcCy, dstCx, dstCy }), background);
   }
 
   // One tuple for the whole loop. A per-pixel {r,g,b,a} would be a hundred million
@@ -113,8 +116,8 @@ export function rotate(image: RawImage, angle: number, options: RotateOptions = 
     let sy = -(0.5 - dstCx) * sin + dy * cos + srcCy;
 
     for (let x = 0; x < width; x++, sx += cos, sy -= sin) {
-      // Outside the source is genuinely empty: leave whatever the fill put there,
-      // rather than smearing an edge pixel outward.
+      // Outside the source is genuinely empty: leave it transparent rather than smearing
+      // an edge pixel outward.
       //
       // A fast path, not a correctness check -- sampleAt already returns transparent out
       // of range, and deleting this fails no test. It stays because the corners are
@@ -124,15 +127,43 @@ export function rotate(image: RawImage, angle: number, options: RotateOptions = 
 
       sampleAt(image, sx - 0.5, sy - 0.5, resampling, pixel);
 
-      // A sample that resolved to nothing leaves the fill in place, so a background
-      // colour survives at the very edge instead of being punched transparent.
-      if (pixel[3] === 0 && background !== undefined) continue;
-
       out.data.set(pixel, (y * width + x) * 4);
     }
   }
 
-  return out;
+  return over(out, background);
+}
+
+/**
+ * Put `background` behind the rotated image, in place.
+ *
+ * One pass after every kernel, rather than a fill before it that each loop has to respect.
+ * They did not: a half-transparent sample overwrote the fill, so a logo rotated onto white
+ * kept a see-through ring, and a different one for each kernel.
+ */
+function over(image: RawImage, background: RGBA | undefined): RawImage {
+  if (background === undefined) return image;
+  const { data } = image;
+  const [r, g, b, a] = background;
+
+  for (let i = 0; i < data.length; i += 4) {
+    const top = data[i + 3]!;
+    if (top === 255) continue;
+    if (top === 0) {
+      data[i] = r;
+      data[i + 1] = g;
+      data[i + 2] = b;
+      data[i + 3] = a;
+      continue;
+    }
+    const under = a * (1 - top / 255);
+    const alpha = top + under;
+    data[i] = (data[i]! * top + r * under) / alpha;
+    data[i + 1] = (data[i + 1]! * top + g * under) / alpha;
+    data[i + 2] = (data[i + 2]! * top + b * under) / alpha;
+    data[i + 3] = alpha;
+  }
+  return image;
 }
 
 interface Geometry {
@@ -142,7 +173,6 @@ interface Geometry {
   srcCy: number;
   dstCx: number;
   dstCy: number;
-  background: RGBA | undefined;
 }
 
 /**
@@ -154,7 +184,7 @@ interface Geometry {
  * generic path, including the sub-pixel centring and the coloured-transparency halo.
  */
 function rotateBilinear(image: RawImage, out: RawImage, geo: Geometry): RawImage {
-  const { cos, sin, srcCx, srcCy, dstCx, dstCy, background } = geo;
+  const { cos, sin, srcCx, srcCy, dstCx, dstCy } = geo;
   const { width, height } = out;
   const sw = image.width;
   const sh = image.height;
@@ -196,13 +226,9 @@ function rotateBilinear(image: RawImage, out: RawImage, geo: Geometry): RawImage
       const w11 = fx * fy;
 
       const a = src[i00 + 3]! * w00 + src[i10 + 3]! * w10 + src[i01 + 3]! * w01 + src[i11 + 3]! * w11;
-      if (a === 0 && background !== undefined) continue;
+      if (a === 0) continue; // Fully transparent: nothing to un-premultiply.
 
       const at = (y * width + x) * 4;
-      if (a === 0) {
-        // Fully transparent: nothing to un-premultiply, and the fill already holds.
-        continue;
-      }
 
       // Un-premultiply straight back out, so the buffer stays non-premultiplied RGBA.
       const unmul = alpha ? 255 / a : 1;

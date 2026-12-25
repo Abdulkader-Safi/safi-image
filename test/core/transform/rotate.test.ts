@@ -223,3 +223,24 @@ test('angles just off a right angle take the resampled path', () => {
   const out = rotate(solid(50, 50), 89.9);
   assert.ok(out.width > 50, 'must not be treated as an exact 90');
 });
+
+test('an angle a rounding error away from a right angle still rotates', () => {
+  const src = solid(3, 5);
+  assert.deepEqual(rotate(src, 90.00000000000001).data, rotate(src, 90).data);
+  assert.deepEqual(rotate(src, 0.1 + 0.2 - 0.3).data, src.data);
+});
+
+for (const resampling of ['nearest', 'bilinear', 'lanczos3'] as const) {
+  test(`an opaque background leaves nothing see-through (${resampling})`, () => {
+    // Transparent, half-transparent and opaque columns, so every kind of sample occurs.
+    const src = createImage(30, 30);
+    for (let i = 0; i < 900; i++) src.data[i * 4 + 3] = [0, 128, 255][Math.floor((i % 30) / 10)]!;
+
+    const out = rotate(src, 10, { resampling, background: [255, 255, 255, 255] });
+    for (let i = 3; i < out.data.length; i += 4) assert.equal(out.data[i], 255);
+
+    // Black at half alpha over white is mid grey.
+    const [r] = px(out, Math.floor(out.width / 2), Math.floor(out.height / 2));
+    assert.ok(Math.abs(r! - 127) <= 2, `got ${r}`);
+  });
+}
