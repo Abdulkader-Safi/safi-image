@@ -6,7 +6,7 @@
  */
 
 import { InvalidOptionError } from '../errors.ts';
-import { createImage, pixelsOf, type RawImage } from '../image.ts';
+import { createImage, DEFAULT_MAX_PIXELS, pixelsOf, type RawImage } from '../image.ts';
 
 /**
  * The kernels, as data. The TYPE is derived from this rather than the other way round, so
@@ -78,8 +78,13 @@ export function resampleTo(
   const alpha = hasAlpha(src);
   const source = alpha ? premultiply(src) : src;
 
-  const horizontal = resample1D(source, width, src.height, kernel, true);
-  const out = resample1D(horizontal, width, height, kernel, false);
+  // Widening a very tall image builds a huge intermediate for a small output. When it would
+  // pass the cap, go vertical first: if source and output both fit, one order always does.
+  const widthFirst = width * src.height <= DEFAULT_MAX_PIXELS;
+  const half = widthFirst
+    ? resample1D(source, width, src.height, kernel, true)
+    : resample1D(source, src.width, height, kernel, false);
+  const out = resample1D(half, width, height, kernel, !widthFirst);
 
   return alpha ? unpremultiply(out) : out;
 }

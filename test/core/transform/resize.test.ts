@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { resize, maxLongEdge } from '../../../src/core/transform/resize.ts';
-import { InvalidOptionError } from '../../../src/core/errors.ts';
+import { ImageTooLargeError, InvalidOptionError } from '../../../src/core/errors.ts';
 import { createImage, type RawImage } from '../../../src/core/image.ts';
 
 // features/resize.md, features/resampling.md, features/max-long-edge.md.
@@ -337,4 +337,27 @@ test('maxLongEdge never enlarges, for any input', () => {
 test('maxLongEdge rejects a size outside 1 to 20000', () => {
   assert.throws(() => maxLongEdge(createImage(10, 10), 0), InvalidOptionError);
   assert.throws(() => maxLongEdge(createImage(10, 10), 20001), InvalidOptionError);
+});
+
+// --- long thin images ----------------------------------------------------------------
+
+test('a derived dimension past the pixel cap throws instead of exhausting memory', () => {
+  assert.throws(() => resize(createImage(10, 20000), { width: 20000 }), ImageTooLargeError);
+  assert.throws(() => resize(createImage(1, 600_000), { width: 2 }), InvalidOptionError);
+});
+
+test('narrowing an image taller than 20000 still works', () => {
+  const out = resize(createImage(10, 40000), { width: 8 });
+  assert.deepEqual([out.width, out.height], [8, 32000]);
+});
+
+test('cover on a long thin image crops before it scales', () => {
+  const out = resize(createImage(1, 20000, [10, 20, 30, 255]), { width: 1000, height: 1000, fit: 'cover' });
+  assert.deepEqual([out.width, out.height], [1000, 1000]);
+  assert.deepEqual([...out.data.subarray(0, 4)], [10, 20, 30, 255]);
+});
+
+test('fill on a tall image never builds an intermediate past the cap', () => {
+  const out = resize(createImage(1, 20000, [10, 20, 30, 255]), { width: 20000, height: 1 });
+  assert.deepEqual([...out.data.subarray(-4)], [10, 20, 30, 255]);
 });
