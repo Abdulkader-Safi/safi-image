@@ -1,6 +1,6 @@
 {
   "name": "safi-image",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Pure TypeScript image manipulation for Node and Bun. No native binaries, no compile step.",
   "keywords": [
     "image",
