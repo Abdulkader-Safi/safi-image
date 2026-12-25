@@ -430,6 +430,11 @@ function toRgba(
   /** Scale a sub-byte sample so its full range maps onto 0-255: 2-bit 0..3 -> 0,85,170,255. */
   const scale = bitDepth < 8 ? 255 / ((1 << bitDepth) - 1) : 1;
 
+  if (bitDepth === 8 && colourType === ColourType.TruecolourAlpha) {
+    image.data.set(raw);
+    return image;
+  }
+
   for (let y = 0; y < height; y++) {
     const row = y * stride;
 

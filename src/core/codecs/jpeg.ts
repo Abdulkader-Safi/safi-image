@@ -443,6 +443,8 @@ interface HuffmanTable {
   /** valoffset[l] + code indexes straight into values. */
   valoffset: Int32Array;
   values: Uint8Array;
+  /** By the next 8 bits: (length << 8) | value, or 0 when the code is longer than 8. */
+  fast: Uint16Array;
 }
 
 function buildHuffman(spec: HuffmanSpec): HuffmanTable {
@@ -466,7 +468,19 @@ function buildHuffman(spec: HuffmanSpec): HuffmanTable {
   // reaching here at all means the bitstream is not valid for this table.
   maxcode[17] = 0xfffff;
 
-  return { maxcode, valoffset, values: spec.values };
+  // Filled by running the sequential decode on every 8-bit prefix, so the two cannot differ.
+  const fast = new Uint16Array(256);
+  for (let bits = 0; bits < 256; bits++) {
+    for (let l = 1; l <= 8; l++) {
+      const prefix = bits >> (8 - l);
+      if (prefix > maxcode[l]!) continue;
+      const value = spec.values[prefix + valoffset[l]!];
+      if (value !== undefined) fast[bits] = (l << 8) | value;
+      break;
+    }
+  }
+
+  return { maxcode, valoffset, values: spec.values, fast };
 }
 
 /**
@@ -488,6 +502,32 @@ class BitReader {
   constructor(bytes: Uint8Array, at: number) {
     this.bytes = bytes;
     this.at = at;
+  }
+
+  /**
+   * Top the buffer up with whole data bytes. Stops at a marker or the end of the file and
+   * leaves both to readBit, which owns those rules.
+   */
+  private fill(): void {
+    while (this.count <= 24) {
+      const byte = this.bytes[this.at];
+      if (byte === undefined) return;
+      if (byte === 0xff) {
+        if (this.bytes[this.at + 1] !== 0x00) return;
+        this.at++;
+      }
+      this.at++;
+      this.buf = (this.buf << 8) | byte;
+      this.count += 8;
+    }
+  }
+
+  /** Hand back whole bytes that fill() read and nobody used, so `at` is exact again. */
+  align(): void {
+    while (this.count >= 8) {
+      this.count -= 8;
+      this.at -= this.bytes[this.at - 1] === 0x00 && this.bytes[this.at - 2] === 0xff ? 2 : 1;
+    }
   }
 
   readBit(): number {
@@ -524,6 +564,12 @@ class BitReader {
 
   /** Read `n` bits as an unsigned integer, most significant first. */
   receive(n: number): number {
+    if (this.count < n) this.fill();
+    // A corrupt table can ask for more than the 16 bits JPEG allows; that overflows the mask.
+    if (n <= 16 && this.count >= n) {
+      this.count -= n;
+      return (this.buf >>> this.count) & ((1 << n) - 1);
+    }
     let v = 0;
     for (let i = 0; i < n; i++) v = (v << 1) | this.readBit();
     return v;
@@ -541,6 +587,14 @@ class BitReader {
   }
 
   decode(table: HuffmanTable): number {
+    if (this.count < 8) this.fill();
+    if (this.count >= 8) {
+      const hit = table.fast[(this.buf >>> (this.count - 8)) & 0xff]!;
+      if (hit !== 0) {
+        this.count -= hit >> 8;
+        return hit & 0xff;
+      }
+    }
     let code = this.readBit();
     let l = 1;
     while (code > table.maxcode[l]!) {
@@ -559,6 +613,7 @@ class BitReader {
    * and any bits left over from the last symbol are padding.
    */
   restart(): void {
+    this.align();
     this.count = 0;
     this.markerHit = false;
 
@@ -619,6 +674,7 @@ function readScan(
     decodeMcus(reader, scan, frame, dcTables, acTables, restartInterval);
   }
 
+  reader.align();
   return reader.at;
 }
 
@@ -1099,16 +1155,15 @@ class BitWriter {
   }
 
   write(v: number, bits: number): void {
-    for (let i = bits - 1; i >= 0; i--) {
-      this.buf = (this.buf << 1) | ((v >> i) & 1);
-      if (++this.count === 8) {
-        this.byte(this.buf & 0xff);
-        // The mirror of the decoder's unstuffing: a literal 0xff inside entropy data must
-        // be followed by 0x00, or every decoder reads it as a marker.
-        if ((this.buf & 0xff) === 0xff) this.byte(0x00);
-        this.buf = 0;
-        this.count = 0;
-      }
+    this.buf = (this.buf << bits) | (v & ((1 << bits) - 1));
+    this.count += bits;
+    while (this.count >= 8) {
+      this.count -= 8;
+      const byte = (this.buf >> this.count) & 0xff;
+      this.byte(byte);
+      // The mirror of the decoder's unstuffing: a literal 0xff inside entropy data must
+      // be followed by 0x00, or every decoder reads it as a marker.
+      if (byte === 0xff) this.byte(0x00);
     }
   }
 

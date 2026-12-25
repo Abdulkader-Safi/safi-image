@@ -6,7 +6,7 @@
  */
 
 import { InvalidOptionError } from '../errors.ts';
-import { createImage, type RawImage } from '../image.ts';
+import { createImage, pixelsOf, type RawImage } from '../image.ts';
 
 /**
  * The kernels, as data. The TYPE is derived from this rather than the other way round, so
@@ -89,22 +89,23 @@ function resampleNearest(src: RawImage, width: number, height: number): RawImage
   const out = createImage(width, height);
   const xRatio = src.width / width;
   const yRatio = src.height / height;
+  const from = pixelsOf(src.data);
+  const to = pixelsOf(out.data);
 
   for (let y = 0; y < height; y++) {
     const sy = Math.min(src.height - 1, Math.floor(y * yRatio));
     for (let x = 0; x < width; x++) {
       const sx = Math.min(src.width - 1, Math.floor(x * xRatio));
-      const from = (sy * src.width + sx) * 4;
-      out.data.set(src.data.subarray(from, from + 4), (y * width + x) * 4);
+      to[y * width + x] = from[sy * src.width + sx]!;
     }
   }
   return out;
 }
 
-/** One weighted tap: which source sample, and how much of it. */
-interface Tap {
-  index: number;
-  weight: number;
+/** The contiguous run of source samples behind one output position. */
+interface Taps {
+  first: number;
+  weights: Float64Array;
 }
 
 /**
@@ -126,32 +127,49 @@ function resample1D(
   const srcLength = horizontal ? src.width : src.height;
   const taps = planTaps(srcLength, outLength, kernel);
 
-  const rows = horizontal ? height : width;
-  for (let r = 0; r < rows; r++) {
-    for (let o = 0; o < outLength; o++) {
-      let red = 0;
-      let green = 0;
-      let blue = 0;
-      let alpha = 0;
+  const from = src.data;
+  const to = out.data;
 
-      for (const { index, weight } of taps[o]!) {
-        const at = horizontal ? (r * src.width + index) * 4 : (index * src.width + r) * 4;
-        red += src.data[at]! * weight;
-        green += src.data[at + 1]! * weight;
-        blue += src.data[at + 2]! * weight;
-        alpha += src.data[at + 3]! * weight;
+  if (horizontal) {
+    for (let y = 0; y < height; y++) {
+      const row = y * src.width * 4;
+      let o = y * width * 4;
+      for (let x = 0; x < width; x++, o += 4) {
+        const { first, weights } = taps[x]!;
+        let red = 0;
+        let green = 0;
+        let blue = 0;
+        let alpha = 0;
+        for (let i = 0, at = row + first * 4; i < weights.length; i++, at += 4) {
+          const w = weights[i]!;
+          red += from[at]! * w;
+          green += from[at + 1]! * w;
+          blue += from[at + 2]! * w;
+          alpha += from[at + 3]! * w;
+        }
+        // Saturates on write: Lanczos legitimately produces -3 and 280.
+        to[o] = red;
+        to[o + 1] = green;
+        to[o + 2] = blue;
+        to[o + 3] = alpha;
       }
-
-      // Uint8ClampedArray saturates on write, which is exactly why RawImage uses it:
-      // a Lanczos kernel legitimately produces -3 and 280 and must not wrap.
-      const to = horizontal ? (r * width + o) * 4 : (o * width + r) * 4;
-      out.data[to] = red;
-      out.data[to + 1] = green;
-      out.data[to + 2] = blue;
-      out.data[to + 3] = alpha;
     }
+    return out;
   }
 
+  // Vertical: accumulate whole rows, so memory is read in order rather than by column.
+  const stride = width * 4;
+  const sum = new Float64Array(stride);
+  for (let y = 0; y < height; y++) {
+    const { first, weights } = taps[y]!;
+    sum.fill(0);
+    for (let i = 0; i < weights.length; i++) {
+      const w = weights[i]!;
+      const row = (first + i) * stride;
+      for (let x = 0; x < stride; x++) sum[x] = sum[x]! + from[row + x]! * w;
+    }
+    to.set(sum, y * stride);
+  }
   return out;
 }
 
@@ -164,14 +182,14 @@ function resample1D(
  * sparkling detail. Widening the support to cover the whole source region being
  * averaged is the fix, and it is why this is not "just bilinear".
  */
-function planTaps(srcLength: number, outLength: number, kernel: Resampling): Tap[][] {
+function planTaps(srcLength: number, outLength: number, kernel: Resampling): Taps[] {
   const scale = outLength / srcLength;
   const support = kernel === 'lanczos3' ? LOBES : 1;
   // Minifying: stretch the footprint so every source pixel in the region contributes.
   const filterScale = scale < 1 ? 1 / scale : 1;
   const radius = support * filterScale;
 
-  const plan: Tap[][] = [];
+  const plan: Taps[] = [];
 
   for (let o = 0; o < outLength; o++) {
     // Sample from pixel centres, so the mapping stays symmetric and does not drift.
@@ -179,22 +197,21 @@ function planTaps(srcLength: number, outLength: number, kernel: Resampling): Tap
     const first = Math.max(0, Math.ceil(centre - radius));
     const last = Math.min(srcLength - 1, Math.floor(centre + radius));
 
-    const taps: Tap[] = [];
+    const weights = new Float64Array(Math.max(0, last - first + 1));
     let total = 0;
 
     for (let i = first; i <= last; i++) {
       const weight = weigh((i - centre) / filterScale, kernel);
-      if (weight === 0) continue;
-      taps.push({ index: i, weight });
+      weights[i - first] = weight;
       total += weight;
     }
 
     // Normalise, so the taps always sum to 1 even where the footprint hangs off the
     // edge. Without this the border darkens (or lightens) visibly.
     if (total === 0) {
-      plan.push([{ index: Math.min(srcLength - 1, Math.max(0, Math.round(centre))), weight: 1 }]);
+      plan.push({ first: Math.min(srcLength - 1, Math.max(0, Math.round(centre))), weights: Float64Array.of(1) });
     } else {
-      plan.push(taps.map((t) => ({ index: t.index, weight: t.weight / total })));
+      plan.push({ first, weights: weights.map((w) => w / total) });
     }
   }
 

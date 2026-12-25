@@ -9,7 +9,9 @@
  */
 
 import { InvalidOptionError } from '../errors.ts';
-import { createImage, type RawImage } from '../image.ts';
+import { createImage, pixelsOf, type RawImage } from '../image.ts';
+
+const TILE = 32;
 
 /** Positive is clockwise. Stated once, never wavered from. */
 export function rotate90(image: RawImage, angle: number): RawImage {
@@ -26,10 +28,9 @@ export function rotate90(image: RawImage, angle: number): RawImage {
   if (turn === 180 || turn === -180) {
     const out = createImage(width, height);
     const pixels = width * height;
-    for (let i = 0; i < pixels; i++) {
-      const from = (pixels - 1 - i) * 4;
-      out.data.set(data.subarray(from, from + 4), i * 4);
-    }
+    const src = pixelsOf(data);
+    const dst = pixelsOf(out.data);
+    for (let i = 0; i < pixels; i++) dst[i] = src[pixels - 1 - i]!;
     return out;
   }
 
@@ -45,12 +46,18 @@ export function rotate90(image: RawImage, angle: number): RawImage {
   // blocks, keeping both regions resident) is several times faster on a 12MP photo.
   // Left naive until a benchmark says the plugin stutters -- this is four lines and
   // obviously correct, and it is the reference any tiled version gets tested against.
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const from = (y * width + x) * 4;
-      const toX = clockwise ? height - 1 - y : y;
-      const toY = clockwise ? x : width - 1 - x;
-      out.data.set(data.subarray(from, from + 4), (toY * height + toX) * 4);
+  const src = pixelsOf(data);
+  const dst = pixelsOf(out.data);
+  for (let ty = 0; ty < height; ty += TILE) {
+    const yEnd = Math.min(height, ty + TILE);
+    for (let tx = 0; tx < width; tx += TILE) {
+      const xEnd = Math.min(width, tx + TILE);
+      for (let y = ty; y < yEnd; y++) {
+        const toX = clockwise ? height - 1 - y : y;
+        for (let x = tx; x < xEnd; x++) {
+          dst[(clockwise ? x : width - 1 - x) * height + toX] = src[y * width + x]!;
+        }
+      }
     }
   }
 

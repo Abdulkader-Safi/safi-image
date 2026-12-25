@@ -442,6 +442,8 @@ function collect(image: RawImage): ColorCount[] {
  */
 function medianCut(colors: ColorCount[], budget: number): [number, number, number][] {
   let boxes: ColorCount[][] = [colors];
+  // Parallel to `boxes`. Only the two halves of a split change, so only they are measured.
+  let axes = [widestAxis(colors)];
 
   while (boxes.length < budget) {
     // Split the box with the longest axis. Picking by colour count instead is a defensible
@@ -453,7 +455,7 @@ function medianCut(colors: ColorCount[], budget: number): [number, number, numbe
 
     for (let i = 0; i < boxes.length; i++) {
       if (boxes[i]!.length < 2) continue;
-      const [, range] = widestAxis(boxes[i]!);
+      const range = axes[i]![1];
       if (range > longest) {
         longest = range;
         target = i;
@@ -463,7 +465,7 @@ function medianCut(colors: ColorCount[], budget: number): [number, number, numbe
     if (target < 0) break; // every box holds a single colour: nothing left to split
 
     const box = boxes[target]!;
-    const [axis] = widestAxis(box);
+    const [axis] = axes[target]!;
     box.sort((a, b) => a.rgb[axis]! - b.rgb[axis]!);
 
     // The median by PIXEL COUNT, not by index: half the pixels each side, so a box is cut
@@ -477,7 +479,10 @@ function medianCut(colors: ColorCount[], budget: number): [number, number, numbe
       if (running * 2 >= total) break;
     }
 
-    boxes = [...boxes.slice(0, target), box.slice(0, split), box.slice(split), ...boxes.slice(target + 1)];
+    const low = box.slice(0, split);
+    const high = box.slice(split);
+    boxes = [...boxes.slice(0, target), low, high, ...boxes.slice(target + 1)];
+    axes = [...axes.slice(0, target), widestAxis(low), widestAxis(high), ...axes.slice(target + 1)];
   }
 
   return boxes.map(average);
@@ -517,36 +522,62 @@ function average(box: ColorCount[]): [number, number, number] {
   return [Math.round(r / n), Math.round(g / n), Math.round(b / n)];
 }
 
-/** Squared distance in RGB. Squared because only the ordering matters, and sqrt is not free. */
-function distance(r: number, g: number, b: number, to: [number, number, number]): number {
-  const dr = r - to[0];
-  const dg = g - to[1];
-  const db = b - to[2];
-  return dr * dr + dg * dg + db * db;
-}
+type Nearest = (r: number, g: number, b: number) => number;
 
-function nearest(r: number, g: number, b: number, table: [number, number, number][]): number {
-  let best = 0;
-  let bestDistance = Infinity;
-
-  for (let i = 0; i < table.length; i++) {
-    const d = distance(r, g, b, table[i]!);
-    if (d < bestDistance) {
-      bestDistance = d;
-      best = i;
-    }
+/**
+ * Nearest palette entry by squared RGB distance; the lowest index wins a tie.
+ *
+ * Sorted by green and searched outward from the target, so it stops once the green gap
+ * alone is worse than the best match, instead of measuring all 256 entries per pixel.
+ */
+function nearestIn(table: [number, number, number][]): Nearest {
+  const n = table.length;
+  const order = table.map((_, i) => i).sort((x, y) => table[x]![1] - table[y]![1]);
+  const red = Int32Array.from(order, (i) => table[i]![0]);
+  const green = Int32Array.from(order, (i) => table[i]![1]);
+  const blue = Int32Array.from(order, (i) => table[i]![2]);
+  const index = Int32Array.from(order);
+  /** First sorted position whose green is at least g. */
+  const start = new Int32Array(256);
+  for (let g = 0, p = 0; g < 256; g++) {
+    while (p < n && green[p]! < g) p++;
+    start[g] = p;
   }
-  return best;
+
+  return (r, g, b) => {
+    let up = start[g]!;
+    let down = up - 1;
+    let best = 0;
+    let bestDistance = Infinity;
+
+    while (up < n || down >= 0) {
+      const upGap = up < n ? green[up]! - g : Infinity;
+      const downGap = down >= 0 ? g - green[down]! : Infinity;
+      const gap = Math.min(upGap, downGap);
+      if (gap * gap > bestDistance) break;
+
+      const p = upGap <= downGap ? up++ : down--;
+      const dr = r - red[p]!;
+      const db = b - blue[p]!;
+      const d = dr * dr + gap * gap + db * db;
+      if (d < bestDistance || (d === bestDistance && index[p]! < best)) {
+        bestDistance = d;
+        best = index[p]!;
+      }
+    }
+    return best;
+  };
 }
 
 function mapNearest(image: RawImage, table: [number, number, number][], transparent: boolean): Uint8Array {
   const out = new Uint8Array(image.width * image.height);
+  const nearest = nearestIn(table);
 
   for (let i = 0, p = 0; i < image.data.length; i += 4, p++) {
     out[p] =
       transparent && image.data[i + 3]! < 128
         ? table.length
-        : nearest(image.data[i]!, image.data[i + 1]!, image.data[i + 2]!, table);
+        : nearest(image.data[i]!, image.data[i + 1]!, image.data[i + 2]!);
   }
   return out;
 }
@@ -562,6 +593,7 @@ function mapNearest(image: RawImage, table: [number, number, number][], transpar
 function mapDithered(image: RawImage, table: [number, number, number][], transparent: boolean): Uint8Array {
   const { width, height, data } = image;
   const out = new Uint8Array(width * height);
+  const nearest = nearestIn(table);
 
   // Float, and a copy: the diffused error has to accumulate at better than 8-bit precision
   // and must not be clamped, or the whole mechanism rounds itself away.
@@ -595,7 +627,7 @@ function mapDithered(image: RawImage, table: [number, number, number][], transpa
       const g = clamp(work[w + 1]!);
       const b = clamp(work[w + 2]!);
 
-      const index = nearest(r, g, b, table);
+      const index = nearest(r, g, b);
       out[p] = index;
 
       const chosen = table[index]!;

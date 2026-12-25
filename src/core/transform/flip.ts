@@ -6,7 +6,7 @@
  * rotate90.
  */
 
-import { createImage, type RawImage } from '../image.ts';
+import { createImage, pixelsOf, type RawImage } from '../image.ts';
 
 export interface FlipOptions {
   /**
@@ -29,6 +29,8 @@ export function flip(image: RawImage, { horizontal = false, vertical = false }: 
 
   const out = createImage(width, height);
   const rowBytes = width * 4;
+  const src = pixelsOf(data);
+  const dst = pixelsOf(out.data);
 
   for (let y = 0; y < height; y++) {
     const srcRow = (vertical ? height - 1 - y : y) * rowBytes;
@@ -42,8 +44,7 @@ export function flip(image: RawImage, { horizontal = false, vertical = false }: 
     // Reverse pixel order within the row. Both axes are handled in this one pass
     // rather than two, which halves the memory traffic.
     for (let x = 0; x < width; x++) {
-      const from = srcRow + (width - 1 - x) * 4;
-      out.data.set(data.subarray(from, from + 4), (y * width + x) * 4);
+      dst[y * width + x] = src[srcRow / 4 + width - 1 - x]!;
     }
   }
 
