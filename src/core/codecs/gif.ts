@@ -38,8 +38,8 @@ export interface GifEncodeOptions {
 }
 
 /** Read the logical screen size without decoding the frame. */
-export function probeGif(bytes: Uint8Array): { width: number; height: number } {
-  const screen = readScreen(bytes);
+export function probeGif(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): { width: number; height: number } {
+  const screen = readScreen(bytes, maxPixels);
   return { width: screen.width, height: screen.height };
 }
 
@@ -48,8 +48,8 @@ export function probeGif(bytes: Uint8Array): { width: number; height: number } {
  *
  * @throws {CorruptImageError} for a malformed or truncated file
  */
-export function decodeGif(bytes: Uint8Array): RawImage {
-  const screen = readScreen(bytes);
+export function decodeGif(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): RawImage {
+  const screen = readScreen(bytes, maxPixels);
   const image = createImage(screen.width, screen.height);
 
   let at = screen.dataStart;
@@ -72,7 +72,7 @@ export function decodeGif(bytes: Uint8Array): RawImage {
     }
 
     if (block === IMAGE_DESCRIPTOR) {
-      readFrame(bytes, at, screen, transparentIndex, image);
+      readFrame(bytes, at, screen, transparentIndex, image, maxPixels);
       // Frame 0 and no further. Everything after is another frame we do not composite.
       return image;
     }
@@ -118,7 +118,7 @@ interface Screen {
   dataStart: number;
 }
 
-function readScreen(bytes: Uint8Array): Screen {
+function readScreen(bytes: Uint8Array, maxPixels: number): Screen {
   if (bytes.length < 13) {
     throw new CorruptImageError('Not a GIF: too short to hold a header.');
   }
@@ -135,8 +135,8 @@ function readScreen(bytes: Uint8Array): Screen {
   if (width < 1 || height < 1) {
     throw new CorruptImageError(`GIF declares an invalid logical screen: ${width}x${height}.`);
   }
-  if (width * height > DEFAULT_MAX_PIXELS) {
-    throw new ImageTooLargeError(width, height, DEFAULT_MAX_PIXELS);
+  if (width * height > maxPixels) {
+    throw new ImageTooLargeError(width, height, maxPixels);
   }
 
   const flags = bytes[10]!;
@@ -164,7 +164,14 @@ function skipBlocks(bytes: Uint8Array, at: number): number {
 // --- decode --------------------------------------------------------------------------
 
 /** Read one image descriptor and paint its frame onto the logical screen. */
-function readFrame(bytes: Uint8Array, at: number, screen: Screen, transparentIndex: number, image: RawImage): void {
+function readFrame(
+  bytes: Uint8Array,
+  at: number,
+  screen: Screen,
+  transparentIndex: number,
+  image: RawImage,
+  maxPixels: number,
+): void {
   if (at + 10 > bytes.length) throw new CorruptImageError('GIF image descriptor is truncated.');
 
   const x = bytes[at + 1]! | (bytes[at + 2]! << 8);
@@ -192,6 +199,10 @@ function readFrame(bytes: Uint8Array, at: number, screen: Screen, transparentInd
   if (width < 1 || height < 1) {
     throw new CorruptImageError(`GIF frame has an invalid size: ${width}x${height}.`);
   }
+
+  // The frame has its own size, unrelated to the screen the first guard measured: a 35-byte
+  // file can put a 65535x65535 frame on a 1x1 screen.
+  if (width * height > maxPixels) throw new ImageTooLargeError(width, height, maxPixels);
 
   const indices = decompress(bytes, cursor, width * height);
   const entries = table.length / 3;

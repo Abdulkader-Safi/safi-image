@@ -47,6 +47,9 @@ const Photometric = {
   Palette: 3,
 } as const;
 
+/** RGBA plus a few extra channels, which are skipped. */
+const MAX_SAMPLES = 8;
+
 /** Byte width of each IFD field type, indexed by the type code. */
 const TYPE_SIZE = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8];
 
@@ -56,10 +59,10 @@ export interface TiffEncodeOptions {
 }
 
 /** Read the size from IFD0 without decoding the strips. */
-export function probeTiff(bytes: Uint8Array): { width: number; height: number } {
+export function probeTiff(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): { width: number; height: number } {
   const { reader, ifd } = openTiff(bytes);
   const dir = readIfd(reader, ifd);
-  const { width, height } = readSize(reader, dir);
+  const { width, height } = readSize(reader, dir, maxPixels);
   return { width, height };
 }
 
@@ -69,7 +72,7 @@ export function probeTiff(bytes: Uint8Array): { width: number; height: number } 
  * @throws {UnsupportedFormatError} for tiled, BigTIFF, JPEG-in-TIFF or CCITT files
  * @throws {CorruptImageError} for a malformed or truncated file
  */
-export function decodeTiff(bytes: Uint8Array): RawImage {
+export function decodeTiff(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): RawImage {
   const { reader, ifd } = openTiff(bytes);
   // First IFD only. A multi-page TIFF decodes page 0 with no error, same reasoning as an
   // animated GIF: page 0 beats refusing the file.
@@ -79,7 +82,7 @@ export function decodeTiff(bytes: Uint8Array): RawImage {
     throw new UnsupportedFormatError(bytes, 'Tiled TIFF is not supported; only strip-based TIFF is.');
   }
 
-  const { width, height } = readSize(reader, dir);
+  const { width, height } = readSize(reader, dir, maxPixels);
   const compression = value(reader, dir, Tag.Compression) ?? Compression.None;
   checkCompression(bytes, compression);
 
@@ -87,6 +90,11 @@ export function decodeTiff(bytes: Uint8Array): RawImage {
   const bits = values(reader, dir, Tag.BitsPerSample);
   const bitsPerSample = bits.length > 0 ? bits[0]! : 1;
   const photometric = value(reader, dir, Tag.Photometric) ?? Photometric.BlackIsZero;
+
+  // Multiplied into the row size, so an unchecked 65535 turns a legal 1000x1000 into 65 GB.
+  if (samplesPerPixel < 1 || samplesPerPixel > MAX_SAMPLES) {
+    throw new UnsupportedFormatError(bytes, `TIFF with ${samplesPerPixel} samples per pixel is not supported.`);
+  }
 
   for (const b of bits) {
     if (b !== bitsPerSample) {
@@ -242,7 +250,7 @@ function values(reader: Reader, dir: Map<number, Entry>, tag: number): number[] 
   return Array.from({ length: entry.count }, (_, i) => field(reader, entry, i));
 }
 
-function readSize(reader: Reader, dir: Map<number, Entry>): { width: number; height: number } {
+function readSize(reader: Reader, dir: Map<number, Entry>, maxPixels: number): { width: number; height: number } {
   const width = value(reader, dir, Tag.ImageWidth);
   const height = value(reader, dir, Tag.ImageLength);
 
@@ -253,8 +261,8 @@ function readSize(reader: Reader, dir: Map<number, Entry>): { width: number; hei
     throw new CorruptImageError(`TIFF declares an invalid size: ${width}x${height}.`);
   }
   // Before allocation: the tags are four bytes each and can ask for anything.
-  if (width * height > DEFAULT_MAX_PIXELS) {
-    throw new ImageTooLargeError(width, height, DEFAULT_MAX_PIXELS);
+  if (width * height > maxPixels) {
+    throw new ImageTooLargeError(width, height, maxPixels);
   }
   return { width, height };
 }

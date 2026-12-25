@@ -79,7 +79,7 @@ export function decodePng(bytes: Uint8Array): RawImage {
   const header = readHeader(bytes);
   const { palette, alpha, data } = readChunks(bytes, header);
 
-  const inflated = inflate(data);
+  const inflated = inflate(data, header);
   const raw = header.interlace === 1 ? deinterlace(inflated, header) : unfilterPass(inflated, header, header.width, header.height);
 
   return toRgba(raw, header, palette, alpha);
@@ -250,11 +250,27 @@ function verifyCrc(bytes: Uint8Array, at: number, length: number): void {
   }
 }
 
-function inflate(parts: Uint8Array[]): Uint8Array {
+/** How many bytes of filtered scanlines this header implies. */
+function scanlineBytes({ width, height, bitDepth, colourType, interlace }: Header): number {
+  const size = (w: number, h: number): number =>
+    w <= 0 || h <= 0 ? 0 : h * (Math.ceil((w * CHANNELS[colourType]! * bitDepth) / 8) + 1);
+  if (interlace === 0) return size(width, height);
+  return ADAM7.reduce(
+    (sum, p) => sum + size(Math.ceil((width - p.xStart) / p.xStep), Math.ceil((height - p.yStart) / p.yStep)),
+    0,
+  );
+}
+
+/** Some writers leave a little junk after the last row. Allow that much and no more. */
+const INFLATE_SLACK = 65536;
+
+function inflate(parts: Uint8Array[], header: Header): Uint8Array {
   try {
     // The DEFLATE stream spans the IDAT chunks, so they must be joined before
     // inflating. Inflating each chunk separately fails on every real multi-IDAT file.
-    return inflateSync(concat(parts));
+    // Capped: DEFLATE reaches 1000:1, so without a limit a 1x1 header and a 10 MB file
+    // inflate to 10 GB, past a size guard that only saw the 1x1.
+    return inflateSync(concat(parts), { maxOutputLength: scanlineBytes(header) + INFLATE_SLACK });
   } catch (cause) {
     throw new CorruptImageError('PNG pixel data could not be decompressed.', { cause });
   }

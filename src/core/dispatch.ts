@@ -76,7 +76,7 @@ interface Codec {
    * has to reject a hostile file before any bytes reach a WASM heap that grows in pages
    * and fails ungracefully, so probe cannot be allowed to need the module it protects.
    */
-  probe(bytes: Uint8Array): { width: number; height: number };
+  probe(bytes: Uint8Array, maxPixels?: number): { width: number; height: number };
   /**
    * Async only for WebP, whose codec arrives via dynamic import. The rest return directly.
    *
@@ -84,7 +84,7 @@ interface Codec {
    * act on it cheaply (features/fast-decode.md). decode() caps whatever comes back, so a
    * codec that ignores it is correct, just not fast.
    */
-  decode(bytes: Uint8Array, hint?: number): RawImage | Promise<RawImage>;
+  decode(bytes: Uint8Array, hint: number | undefined, maxPixels: number): RawImage | Promise<RawImage>;
   encode(image: RawImage, opts: never): Uint8Array | Promise<Uint8Array>;
   /**
    * Every option this format understands. The types above already say this, and say it
@@ -110,13 +110,24 @@ const CODECS: Partial<Record<Format, Codec>> = {
   jpeg: {
     // The only codec that can act on the hint, and the format the plugin sees most.
     probe: probeJpeg,
-    decode: (bytes, hint) => decodeJpeg(bytes, hint === undefined ? {} : { hintMaxLongEdge: hint }),
+    decode: (bytes, hint, maxPixels) =>
+      decodeJpeg(bytes, hint === undefined ? { maxPixels } : { hintMaxLongEdge: hint, maxPixels }),
     encode: encodeJpeg,
     options: ['quality', 'background'],
   },
-  gif: { probe: probeGif, decode: decodeGif, encode: encodeGif, options: ['colors', 'dither'] },
+  gif: {
+    probe: probeGif,
+    decode: (bytes, _hint, maxPixels) => decodeGif(bytes, maxPixels),
+    encode: encodeGif,
+    options: ['colors', 'dither'],
+  },
   bmp: { probe: probeBmp, decode: decodeBmp, encode: encodeBmp, options: ['background'] },
-  tiff: { probe: probeTiff, decode: decodeTiff, encode: encodeTiff, options: ['compression'] },
+  tiff: {
+    probe: probeTiff,
+    decode: (bytes, _hint, maxPixels) => decodeTiff(bytes, maxPixels),
+    encode: encodeTiff,
+    options: ['compression'],
+  },
   // No `background`: WebP has real alpha, so there is nothing to composite onto.
   webp: { probe: probeWebp, decode: decodeWebp, encode: encodeWebp, options: ['quality', 'lossless'] },
 };
@@ -149,7 +160,8 @@ export function probe(bytes: Uint8Array): { width: number; height: number } {
   const format = sniff(bytes);
   const codec = format === undefined ? undefined : CODECS[format];
   if (codec === undefined) throw new UnsupportedFormatError(bytes);
-  return codec.probe(bytes);
+  // No cap: this only reads the header, and a caller may be asking in order to pick one.
+  return codec.probe(bytes, Infinity);
 }
 
 /**
@@ -185,11 +197,11 @@ export async function decode(bytes: Uint8Array, opts: DecodeOptions = {}): Promi
   // validates second is a one-line denial of service against anyone who opens an
   // attachment folder. Measured on the DECLARED size, never on the result -- a guard
   // applied after maxLongEdge shrank the image would let the hostile header through.
-  const { width, height } = codec.probe(bytes);
   const maxPixels = opts.maxPixels ?? DEFAULT_MAX_PIXELS;
+  const { width, height } = codec.probe(bytes, maxPixels);
   if (width * height > maxPixels) throw new ImageTooLargeError(width, height, maxPixels);
 
-  const image = await codec.decode(bytes, opts.hintMaxLongEdge);
+  const image = await codec.decode(bytes, opts.hintMaxLongEdge, maxPixels);
   // The seam assertValidImage was written for. No codec here can currently fail it --
   // each validates its own header, and a 0-width BMP throws CORRUPT_IMAGE long before
   // this line -- so it is deliberately an unreachable assertion today. It stays because

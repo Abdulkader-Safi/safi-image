@@ -60,8 +60,8 @@ const DEFAULT_QUALITY = 82;
 // --- public --------------------------------------------------------------------------
 
 /** Read dimensions from the frame header without decoding the scan. */
-export function probeJpeg(bytes: Uint8Array): { width: number; height: number } {
-  const frame = readFrame(bytes, true);
+export function probeJpeg(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): { width: number; height: number } {
+  const frame = readFrame(bytes, true, maxPixels);
   return { width: frame.width, height: frame.height };
 }
 
@@ -77,6 +77,8 @@ export interface JpegDecodeOptions {
    * throwing most of the result away.
    */
   hintMaxLongEdge?: number;
+  /** Refuse a frame larger than this. */
+  maxPixels?: number;
 }
 
 /**
@@ -86,7 +88,7 @@ export interface JpegDecodeOptions {
  * @throws {CorruptImageError} for a malformed or truncated file
  */
 export function decodeJpeg(bytes: Uint8Array, options: JpegDecodeOptions = {}): RawImage {
-  const frame = readFrame(bytes, false, options.hintMaxLongEdge);
+  const frame = readFrame(bytes, false, options.maxPixels ?? DEFAULT_MAX_PIXELS, options.hintMaxLongEdge);
   const { width, height, components } = frame;
 
   for (const c of components) upsample(c, frame);
@@ -184,7 +186,7 @@ interface Frame {
  * the scan -- so a caller sizing a preview does not need a decoder that can read it, and
  * probe works on progressive files that decode does not.
  */
-function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame {
+function readFrame(bytes: Uint8Array, headerOnly: boolean, maxPixels: number, hint?: number): Frame {
   if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== Marker.SOI) {
     throw new CorruptImageError('Not a JPEG: missing the SOI marker.');
   }
@@ -229,13 +231,17 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame
       case Marker.SOF0:
       case Marker.SOF1:
       case Marker.SOF2:
-        frame = readSof(bytes, body, end, marker === Marker.SOF2);
+        frame = readSof(bytes, body, end, marker === Marker.SOF2, maxPixels);
         if (headerOnly) return frame;
         if (frame.progressive) {
           throw new UnsupportedFormatError(
             bytes,
             'Progressive JPEG is not supported yet; only baseline JPEG can be decoded.',
           );
+        }
+        // Here and not in readSof, so that a probe allocates nothing.
+        for (const c of frame.components) {
+          c.coefficients = new Int16Array(c.blocksPerLineForMcu * c.blocksPerColumnForMcu * 64);
         }
         break;
 
@@ -335,6 +341,7 @@ function readSof(
   body: number,
   end: number,
   progressive: boolean,
+  maxPixels: number,
 ): Frame {
   if (body + 6 > end) throw new CorruptImageError('JPEG frame header is truncated.');
 
@@ -352,8 +359,8 @@ function readSof(
   }
   // Before allocation, not after: two bytes of header can ask for 65535x65535, which is
   // 17 GB of RGBA from a file that fits in a tweet.
-  if (width * height > DEFAULT_MAX_PIXELS) {
-    throw new ImageTooLargeError(width, height, DEFAULT_MAX_PIXELS);
+  if (width * height > maxPixels) {
+    throw new ImageTooLargeError(width, height, maxPixels);
   }
   if (count < 1 || body + 6 + count * 3 > end) {
     throw new CorruptImageError('JPEG frame header component list is truncated.');
@@ -400,7 +407,6 @@ function readSof(
     c.blocksPerColumn = Math.ceil((Math.ceil(height / 8) * c.v) / maxV);
     c.blocksPerLineForMcu = mcusPerLine * c.h;
     c.blocksPerColumnForMcu = mcusPerColumn * c.v;
-    c.coefficients = new Int16Array(c.blocksPerLineForMcu * c.blocksPerColumnForMcu * 64);
   }
 
   return { width, height, progressive, maxH, maxV, mcusPerLine, mcusPerColumn, components, adobeTransform: -1, jfif: false };
