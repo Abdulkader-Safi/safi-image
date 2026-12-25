@@ -1,6 +1,6 @@
 
 <p align="center">
-  <img alt="header" src="https://shieldcn.dev/header/glow.svg?title=safi-image&amp;subtitle=Pure+TypeScript+image+editing+for+Node+and+Bun.+PNG%2C+JPEG%2C+WebP%2C+GIF%2C+BMP%2C+TIFF.+No+native+binaries.+23+KB+core.%0A&amp;mode=dark" />
+  <img alt="header" src="https://shieldcn.dev/header/glow.svg?title=safi-image&amp;subtitle=Pure+TypeScript+image+editing+for+Node+and+Bun.+PNG%2C+JPEG%2C+WebP%2C+GIF%2C+BMP%2C+TIFF.+No+native+binaries.+27+KB+core.%0A&amp;mode=dark" />
 </p>
 
 <p align="center">
