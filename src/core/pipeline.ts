@@ -119,7 +119,10 @@ export function applySpec(image: RawImage, spec: PipelineSpec): RawImage {
  * for a "just crop this and save it" edit. The source format is read from the bytes rather
  * than carried on the RawImage, which keeps features/raw-image.md clean.
  */
-export async function runPipeline(spec: PipelineSpec, bytes: Uint8Array): Promise<Uint8Array> {
+export async function runPipeline(live: PipelineSpec, bytes: Uint8Array): Promise<Uint8Array> {
+  // A snapshot, taken before the first await. The caller's builder is still live, and a
+  // slider that moves mid-decode must not change the run already in flight.
+  const spec = structuredClone(live);
   const image = await decode(bytes);
   const out = applySpec(image, spec);
 

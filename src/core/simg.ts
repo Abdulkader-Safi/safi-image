@@ -132,7 +132,8 @@ abstract class Stages<T> {
    * A copy, so a caller holding it cannot mutate the pipeline it came from.
    */
   toJSON(): PipelineSpec {
-    return { ...this.spec };
+    // Deep: a shallow copy still shares crop, resize and the rest.
+    return structuredClone(this.spec);
   }
 }
 
@@ -169,7 +170,7 @@ export class Pipeline extends Stages<Pipeline> {
   constructor(spec: PipelineSpec = {}) {
     // Validated on the way in, always: a spec from a settings file has never met the
     // compiler and may be from an older version, hand-edited, or corrupt.
-    super({ version: 1, ...validateSpec(spec) });
+    super(structuredClone({ version: 1, ...validateSpec(spec) }));
   }
 
   /**
