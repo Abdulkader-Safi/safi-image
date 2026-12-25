@@ -1,13 +1,8 @@
 /**
- * JPEG codec, baseline DCT. See features/codec-jpeg.md.
+ * JPEG codec: baseline and progressive decode, baseline encode. See features/codec-jpeg.md.
  *
  * The biggest, gnarliest codec in the set, and the one that matters most: a vault is
  * mostly photos and photos are mostly JPEG.
- *
- * Progressive (SOF2) is NOT supported yet and throws a clear, specific error. That is a
- * real gap -- a large share of web-sourced JPEGs are progressive -- and it closes before
- * the plugin swap in milestone 7. It is deliberately not blocking the rest of the
- * pipeline from existing.
  */
 
 import { CorruptImageError, ImageTooLargeError, InvalidOptionError, SImgError, UnsupportedFormatError } from '../errors.ts';
@@ -82,9 +77,9 @@ export interface JpegDecodeOptions {
 }
 
 /**
- * Decode a baseline JPEG to RGBA.
+ * Decode a baseline or progressive JPEG to RGBA.
  *
- * @throws {UnsupportedFormatError} for progressive or arithmetic-coded files
+ * @throws {UnsupportedFormatError} for arithmetic-coded files
  * @throws {CorruptImageError} for a malformed or truncated file
  */
 export function decodeJpeg(bytes: Uint8Array, options: JpegDecodeOptions = {}): RawImage {
@@ -156,6 +151,10 @@ interface Component {
   tq: number;
   /** DC predictor, reset at every restart interval. */
   pred: number;
+  /** Blocks still to come with nothing new in this band. Progressive only, reset with `pred`. */
+  eobRun: number;
+  /** Per coefficient, the low bits still held back, or -1 before its first scan. Progressive only. */
+  heldBits: Int8Array;
   dcTable: number;
   acTable: number;
   blocksPerLine: number;
@@ -188,8 +187,7 @@ interface Frame {
 
 /**
  * Walk the marker segments. With `headerOnly`, stop at the frame header and never touch
- * the scan -- so a caller sizing a preview does not need a decoder that can read it, and
- * probe works on progressive files that decode does not.
+ * the scan -- so a caller sizing a preview does not need a decoder that can read it.
  */
 function readFrame(bytes: Uint8Array, headerOnly: boolean, maxPixels: number, hint?: number): Frame {
   if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== Marker.SOI) {
@@ -205,6 +203,8 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, maxPixels: number, hi
   let jfif = false;
   /** Which components a scan has actually covered, so a file missing one is caught. */
   const scanned = new Set<number>();
+  let scans = 0;
+  let ended = false;
 
   let at = 2;
   while (at < bytes.length) {
@@ -216,7 +216,10 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, maxPixels: number, hi
     const marker = bytes[at++];
 
     if (marker === undefined) throw new CorruptImageError('JPEG ended mid-marker.');
-    if (marker === Marker.EOI) break;
+    if (marker === Marker.EOI) {
+      ended = true;
+      break;
+    }
     if (marker === Marker.SOI) continue;
 
     const length = readU16(bytes, at);
@@ -236,14 +239,10 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, maxPixels: number, hi
       case Marker.SOF0:
       case Marker.SOF1:
       case Marker.SOF2:
+        // A second one would allocate every plane again and reset the scan checks.
+        if (frame !== undefined) throw new CorruptImageError('JPEG has more than one frame header.');
         frame = readSof(bytes, body, end, marker === Marker.SOF2, maxPixels);
         if (headerOnly) return frame;
-        if (frame.progressive) {
-          throw new UnsupportedFormatError(
-            bytes,
-            'Progressive JPEG is not supported yet; only baseline JPEG can be decoded.',
-          );
-        }
         // Here and not in readSof, so that a probe allocates nothing.
         for (const c of frame.components) {
           c.coefficients = new Int16Array(c.blocksPerLineForMcu * c.blocksPerColumnForMcu * 64);
@@ -275,6 +274,9 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, maxPixels: number, hi
 
       case Marker.SOS: {
         if (frame === undefined) throw new CorruptImageError('JPEG has a scan before its frame header.');
+        if (frame.progressive && ++scans > MAX_SCANS) {
+          throw new CorruptImageError(`JPEG has more than ${MAX_SCANS} progressive scans.`);
+        }
         // NOT a return. Baseline is USUALLY one interleaved scan covering every component,
         // but it is legal (and cjpeg -scans will produce it) to send each component in its
         // own scan. Stopping at the first one decodes the luma and leaves both chroma
@@ -293,6 +295,11 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, maxPixels: number, hi
 
   if (frame === undefined) throw new CorruptImageError('JPEG has no frame header.');
   if (scanned.size === 0) throw new CorruptImageError('JPEG has no scan data.');
+  // Cut between two scans, a progressive file still decodes, only blurred. EOI is the proof
+  // that no scan is missing.
+  if (frame.progressive && !ended) {
+    throw new CorruptImageError('Progressive JPEG has no end marker: the file is truncated.');
+  }
   frame.adobeTransform = adobeTransform;
   frame.jfif = jfif;
 
@@ -393,6 +400,8 @@ function readSof(
       v,
       tq: bytes[o + 2]!,
       pred: 0,
+      eobRun: 0,
+      heldBits: new Int8Array(64).fill(-1),
       dcTable: 0,
       acTable: 0,
       blocksPerLine: 0,
@@ -408,8 +417,10 @@ function readSof(
   const mcusPerColumn = Math.ceil(height / (8 * maxV));
 
   for (const c of components) {
-    c.blocksPerLine = Math.ceil((Math.ceil(width / 8) * c.h) / maxH);
-    c.blocksPerColumn = Math.ceil((Math.ceil(height / 8) * c.v) / maxV);
+    // One rounding, not two: rounding to blocks first overcounts at ratios like 2:3, and a
+    // non-interleaved scan then reads blocks the file does not have.
+    c.blocksPerLine = Math.ceil((width * c.h) / (8 * maxH));
+    c.blocksPerColumn = Math.ceil((height * c.v) / (8 * maxV));
     c.blocksPerLineForMcu = mcusPerLine * c.h;
     c.blocksPerColumnForMcu = mcusPerColumn * c.v;
   }
@@ -658,6 +669,15 @@ class BitReader {
 // --- scan ----------------------------------------------------------------------------
 
 /**
+ * Encoders write about ten. The cap is there because one short progressive scan can cover
+ * every block of a huge image, so a small file could otherwise buy hours of work.
+ */
+const MAX_SCANS = 500;
+
+/** Reads one block's share of the current scan into `c.coefficients` at `offset`. */
+type BlockReader = (c: Component, offset: number) => void;
+
+/**
  * Decode one entropy-coded scan into its components' coefficients, and return the byte
  * offset just past it. The inverse transform waits until every scan is in.
  */
@@ -672,7 +692,24 @@ function readScan(
   scanned: Set<number>,
 ): number {
   const count = bytes[body]!;
+  // None at all would still walk every MCU, for no data: free work for a hostile file.
+  if (count < 1 || count > 4) throw new CorruptImageError(`JPEG scan declares ${count} components.`);
   if (body + 1 + count * 2 + 3 > end) throw new CorruptImageError('JPEG scan header is truncated.');
+
+  // Which coefficients this scan carries, and which of their bits. Baseline carries them all
+  // and some writers leave junk here, so only progressive reads it.
+  const params = body + 1 + count * 2;
+  const ss = bytes[params]!;
+  const se = bytes[params + 1]!;
+  const ah = bytes[params + 2]! >> 4;
+  const al = bytes[params + 2]! & 15;
+  if (frame.progressive) {
+    // DC travels alone, AC one component at a time, and a refinement adds exactly one bit.
+    const band = ss === 0 ? se === 0 : ss <= se && se <= 63 && count === 1;
+    if (!band || al > 13 || (ah !== 0 && al !== ah - 1)) {
+      throw new CorruptImageError(`JPEG has an invalid progressive scan: ${ss}-${se}, bits ${ah}-${al}.`);
+    }
+  }
 
   const scan: Component[] = [];
   for (let i = 0; i < count; i++) {
@@ -684,24 +721,44 @@ function readScan(
     c.dcTable = tables >> 4;
     c.acTable = tables & 15;
     c.pred = 0;
+    c.eobRun = 0;
     scan.push(c);
-    scanned.add(id);
+    if (frame.progressive) {
+      // Each scan has to pick up where the last one left off. That also bounds the work: no
+      // coefficient can be visited more than 14 times, however many scans the file holds.
+      for (let k = ss; k <= se; k++) {
+        if (c.heldBits[k] !== (ah === 0 ? -1 : ah)) {
+          throw new CorruptImageError(`JPEG progressive scan repeats or skips bits of coefficient ${k}.`);
+        }
+        c.heldBits[k] = al;
+      }
+    }
+    if (!frame.progressive || ss === 0) scanned.add(id); // AC alone is not a picture
   }
 
   const reader = new BitReader(bytes, end);
+  const dc = (c: Component): HuffmanTable => tableOf(dcTables, c.dcTable, c);
+  const ac = (c: Component): HuffmanTable => tableOf(acTables, c.acTable, c);
+
+  let read: BlockReader;
+  if (!frame.progressive) read = (c, offset) => decodeBlock(reader, c, dc(c), ac(c), offset);
+  else if (ss === 0 && ah === 0) read = (c, offset) => decodeDcFirst(reader, c, dc(c), al, offset);
+  else if (ss === 0) read = (c, offset) => decodeDcRefine(reader, c, al, offset);
+  else if (ah === 0) read = (c, offset) => decodeAcFirst(reader, c, ac(c), ss, se, al, offset);
+  else read = (c, offset) => decodeAcRefine(reader, c, ac(c), ss, se, al, offset);
 
   // A scan with one component is NON-interleaved: it walks that component's own blocks
   // directly, with no MCU grouping. With several it walks MCUs, each holding h*v blocks
   // per component. Treating the two the same shears every subsampled multi-scan file.
   if (scan.length === 1) {
     const c = scan[0]!;
-    decodeBlocks(reader, c, dcTables, acTables, c.blocksPerLine, c.blocksPerColumn, restartInterval, (i) => {
+    decodeBlocks(reader, c, read, c.blocksPerLine, c.blocksPerColumn, restartInterval, (i) => {
       const row = Math.floor(i / c.blocksPerLine);
       const col = i % c.blocksPerLine;
       return (row * c.blocksPerLineForMcu + col) * 64;
     });
   } else {
-    decodeMcus(reader, scan, frame, dcTables, acTables, restartInterval);
+    decodeMcus(reader, scan, frame, read, restartInterval);
   }
 
   reader.align();
@@ -712,8 +769,7 @@ function readScan(
 function decodeBlocks(
   reader: BitReader,
   c: Component,
-  dcTables: (HuffmanTable | undefined)[],
-  acTables: (HuffmanTable | undefined)[],
+  read: BlockReader,
   perLine: number,
   perColumn: number,
   restartInterval: number,
@@ -724,7 +780,7 @@ function decodeBlocks(
 
   for (let i = 0; i < total; i++) {
     if (i > 0 && i % interval === 0) restart(reader, [c]);
-    decodeBlock(reader, c, dcTables, acTables, offsetOf(i));
+    read(c, offsetOf(i));
   }
 }
 
@@ -733,8 +789,7 @@ function decodeMcus(
   reader: BitReader,
   scan: Component[],
   frame: Frame,
-  dcTables: (HuffmanTable | undefined)[],
-  acTables: (HuffmanTable | undefined)[],
+  read: BlockReader,
   restartInterval: number,
 ): void {
   const total = frame.mcusPerLine * frame.mcusPerColumn;
@@ -751,7 +806,7 @@ function decodeMcus(
         for (let h = 0; h < c.h; h++) {
           const row = mcuRow * c.v + v;
           const col = mcuCol * c.h + h;
-          decodeBlock(reader, c, dcTables, acTables, (row * c.blocksPerLineForMcu + col) * 64);
+          read(c, (row * c.blocksPerLineForMcu + col) * 64);
         }
       }
     }
@@ -767,23 +822,28 @@ function decodeMcus(
  */
 function restart(reader: BitReader, scan: Component[]): void {
   reader.restart();
-  for (const c of scan) c.pred = 0;
+  for (const c of scan) {
+    c.pred = 0;
+    c.eobRun = 0;
+  }
+}
+
+function tableOf(tables: (HuffmanTable | undefined)[], index: number, c: Component): HuffmanTable {
+  const table = tables[index];
+  if (table === undefined) {
+    throw new CorruptImageError(`JPEG component ${c.id} names a Huffman table the file never defined.`);
+  }
+  return table;
 }
 
 /** One 8x8 block: a differential DC coefficient, then run-length coded AC coefficients. */
 function decodeBlock(
   reader: BitReader,
   c: Component,
-  dcTables: (HuffmanTable | undefined)[],
-  acTables: (HuffmanTable | undefined)[],
+  dc: HuffmanTable,
+  ac: HuffmanTable,
   offset: number,
 ): void {
-  const dc = dcTables[c.dcTable];
-  const ac = acTables[c.acTable];
-  if (dc === undefined || ac === undefined) {
-    throw new CorruptImageError(`JPEG component ${c.id} names a Huffman table the file never defined.`);
-  }
-
   // DC is coded as a difference from the previous block's DC in the same component.
   c.pred += reader.receiveAndExtend(reader.decode(dc));
   c.coefficients[offset] = c.pred;
@@ -805,6 +865,119 @@ function decodeBlock(
     c.coefficients[offset + ZIGZAG[k]!] = reader.receiveAndExtend(size);
     k++;
   }
+}
+
+// Progressive, T.81 annex G. Each coefficient arrives in two ways at once: split into
+// frequency bands (ss to se), and with its low `al` bits held back for later scans.
+
+/** First DC scan: as baseline, but short of its low bits. */
+function decodeDcFirst(reader: BitReader, c: Component, dc: HuffmanTable, al: number, offset: number): void {
+  c.pred += reader.receiveAndExtend(reader.decode(dc));
+  c.coefficients[offset] = c.pred << al;
+}
+
+/** Later DC scans: one raw bit per block. */
+function decodeDcRefine(reader: BitReader, c: Component, al: number, offset: number): void {
+  if (reader.readBit()) c.coefficients[offset]! |= 1 << al;
+}
+
+/** First scan of an AC band. As baseline, plus an end-of-band code that can span blocks. */
+function decodeAcFirst(
+  reader: BitReader,
+  c: Component,
+  ac: HuffmanTable,
+  ss: number,
+  se: number,
+  al: number,
+  offset: number,
+): void {
+  if (c.eobRun > 0) {
+    c.eobRun--;
+    return;
+  }
+
+  let k = ss;
+  while (k <= se) {
+    const rs = reader.decode(ac);
+    const size = rs & 15;
+    const run = rs >> 4;
+
+    if (size === 0) {
+      if (run !== 15) {
+        c.eobRun = (1 << run) + reader.receive(run) - 1; // this block is the first of the run
+        break;
+      }
+      k += 16;
+      continue;
+    }
+
+    k += run;
+    if (k > se) throw new CorruptImageError('JPEG coefficient run overflows its band.');
+    c.coefficients[offset + ZIGZAG[k]!] = reader.receiveAndExtend(size) * (1 << al);
+    k++;
+  }
+}
+
+/**
+ * Later scans of an AC band. Every coefficient already nonzero gets one correction bit, and
+ * those bits sit in between the codes for newly nonzero ones. So a run counts only the
+ * coefficients that are still zero, and even a block inside an end-of-band run has bits to read.
+ */
+function decodeAcRefine(
+  reader: BitReader,
+  c: Component,
+  ac: HuffmanTable,
+  ss: number,
+  se: number,
+  al: number,
+  offset: number,
+): void {
+  const coefficients = c.coefficients;
+  const bit = 1 << al;
+  let k = ss;
+
+  while (k <= se && c.eobRun === 0) {
+    const rs = reader.decode(ac);
+    const size = rs & 15;
+    let run = rs >> 4;
+    let value = 0;
+
+    if (size === 0) {
+      if (run !== 15) {
+        c.eobRun = (1 << run) + reader.receive(run);
+        break;
+      }
+    } else if (size === 1) {
+      value = reader.readBit() ? bit : -bit;
+    } else {
+      throw new CorruptImageError('JPEG refinement scan adds more than one bit.');
+    }
+
+    // Stops on the zero coefficient after the run: the one `value` belongs to.
+    for (; k <= se; k++) {
+      const at = offset + ZIGZAG[k]!;
+      if (coefficients[at] !== 0) refine(reader, coefficients, at, bit);
+      else if (run-- === 0) break;
+    }
+    if (value !== 0) {
+      if (k > se) throw new CorruptImageError('JPEG coefficient run overflows its band.');
+      coefficients[offset + ZIGZAG[k]!] = value;
+    }
+    k++;
+  }
+
+  if (c.eobRun > 0) {
+    for (; k <= se; k++) {
+      const at = offset + ZIGZAG[k]!;
+      if (coefficients[at] !== 0) refine(reader, coefficients, at, bit);
+    }
+    c.eobRun--;
+  }
+}
+
+/** One correction bit: move a nonzero coefficient away from zero, or leave it. */
+function refine(reader: BitReader, coefficients: Int16Array, at: number, bit: number): void {
+  if (reader.readBit()) coefficients[at]! += coefficients[at]! > 0 ? bit : -bit;
 }
 
 /** Dequantise and inverse-transform every block of a component into a sample plane. */

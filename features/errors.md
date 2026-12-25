@@ -34,8 +34,8 @@ not:
 **Built:** `UNSUPPORTED_FORMAT` turned out to cover two different failures. The one written
 here is "the magic bytes matched nothing" — a HEIC, a text file renamed to `.png`. The
 other showed up with the JPEG codec: the magic bytes matched *perfectly*, we know exactly
-what the file is, and we still cannot decode this **variant** of it (a progressive JPEG, an
-arithmetic-coded one, a 12-bit one). The code is right for both — the plugin's action is
+what the file is, and we still cannot decode this **variant** of it (an arithmetic-coded
+JPEG, a 12-bit one). The code is right for both — the plugin's action is
 the same, "this file cannot be opened" — but the default message ("Not a supported image
 format") would be a lie for a file we clearly identified, and would send someone hunting a
 corruption bug that is not there. So the constructor takes an optional `reason` that

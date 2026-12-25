@@ -95,7 +95,7 @@ export class UnsupportedFormatError extends SImgError {
   /**
    * @param bytes the file, for the hex dump
    * @param reason why it cannot be read, when the format IS one we recognise but in a
-   *   variant we cannot decode -- a progressive JPEG, say. Without it the message is the
+   *   variant we cannot decode -- an arithmetic-coded JPEG, say. Without it the message is the
    *   default "we have never heard of this format", which for a file we clearly did
    *   identify would send someone hunting a corruption bug that is not there.
    */

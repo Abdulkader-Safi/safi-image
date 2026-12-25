@@ -12,7 +12,6 @@ import {
   CorruptImageError,
   ImageTooLargeError,
   InvalidOptionError,
-  UnsupportedFormatError,
 } from '../../../src/core/errors.ts';
 import { createImage } from '../../../src/core/image.ts';
 
@@ -67,6 +66,7 @@ const CASES: readonly (readonly [name: string, width: number, height: number, wh
   ['grey', 24, 24, 'a single component'],
   ['restart', 48, 48, 'DRI/RSTn restart markers'],
   ['photo', 40, 28, 'real high-frequency content'],
+  ['progressive', 32, 32, 'progressive, as ImageMagick writes it'],
 ];
 
 for (const [name, width, height, why] of CASES) {
@@ -182,20 +182,102 @@ test('probe reports the size without decoding the scan', () => {
 
 // --- what we deliberately do not support --------------------------------------------
 
-test('progressive JPEG throws a clear, specific error', () => {
-  // Real files ARE progressive and this is a real gap. It closes before the plugin swap.
-  // Until then the error has to name the format, because "corrupt" would send someone
-  // hunting a bug in their file that is not there.
-  assert.throws(
-    () => decodeJpeg(jpg('progressive')),
-    (e: unknown) =>
-      e instanceof UnsupportedFormatError && /progressive/i.test(e.message) && /not supported/i.test(e.message),
-  );
+// jpegtran rearranged the baseline fixtures without touching a coefficient, so both files
+// of a pair hold the same picture.
+for (const name of ['s420', 'odd-17x13', 'grey', 'photo', 'restart']) {
+  test(`progressive ${name} decodes to the same pixels as its baseline twin`, () => {
+    const img = decodeJpeg(jpg(`prog-${name}`));
+    matchesReference(name, img.data, img.width);
+
+    for (const hintMaxLongEdge of [16, 8, 4]) {
+      assert.deepEqual(
+        decodeJpeg(jpg(`prog-${name}`), { hintMaxLongEdge }),
+        decodeJpeg(jpg(name), { hintMaxLongEdge }),
+        `hint ${hintMaxLongEdge}`,
+      );
+    }
+  });
+}
+
+/** Offsets of every SOS marker. Entropy data cannot hold a bare ff da. */
+const scansOf = (bytes: Uint8Array): number[] =>
+  [...bytes.keys()].filter((i) => bytes[i] === 0xff && bytes[i + 1] === 0xda);
+
+test('a progressive JPEG cut anywhere throws, even cleanly between two scans', () => {
+  // What is left between scans is a valid, blurry picture. Returning it would look like a
+  // success and get saved over the original.
+  const bytes = jpg('prog-photo');
+  for (let end = 2; end < bytes.length - 1; end++) {
+    assert.throws(() => decodeJpeg(bytes.subarray(0, end)), CorruptImageError, `cut at ${end}`);
+  }
 });
 
-test('probe works on a progressive JPEG even though decode does not', () => {
-  // The frame header is baseline-shaped either way, and a caller sizing a preview should
-  // not need a decoder that can read the scan.
+test('rejects a progressive scan with impossible parameters', () => {
+  const bytes = jpg('prog-grey');
+  const at = scansOf(bytes)[1]! + 7; // the first AC scan of a one-component file
+  const cases: [string, number[]][] = [
+    ['DC and AC together', [0, 5, 0]],
+    ['band runs backwards', [9, 5, 0]],
+    ['band past the block', [1, 64, 0]],
+    ['shift past 13', [1, 5, 14]],
+    ['refines two bits at once', [1, 5, 0x20]],
+  ];
+  for (const [why, params] of cases) {
+    const bad = bytes.slice();
+    bad.set(params, at);
+    assert.throws(() => decodeJpeg(bad), /invalid progressive scan/, why);
+  }
+});
+
+test('a progressive scan that repeats earlier work is refused', () => {
+  // Otherwise a small file can send the same scan again and again over a huge image.
+  const bytes = jpg('prog-grey');
+  const [first, second] = scansOf(bytes) as [number, number];
+  const twice = Buffer.concat([bytes.subarray(0, second), bytes.subarray(first)]);
+  assert.throws(() => decodeJpeg(new Uint8Array(twice)), /repeats or skips bits/);
+});
+
+test('refuses a progressive JPEG with an absurd number of scans', () => {
+  // Every scan here is legal: one coefficient, one more bit each time, 882 of them.
+  const scan = (k: number, ah: number, al: number): number[] =>
+    [0xff, 0xda, 0, 8, 1, 1, 0, k, k, (ah << 4) | al, 0x7f];
+  const table = (id: number): number[] => [0xff, 0xc4, 0, 20, id, 1, ...Array<number>(15).fill(0), 0];
+  const file = [
+    0xff, 0xd8,
+    0xff, 0xdb, 0, 67, 0, ...Array<number>(64).fill(1),
+    0xff, 0xc2, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0,
+    ...table(0x00), ...table(0x10),
+    ...scan(0, 0, 0),
+  ];
+  const end = [0xff, 0xd9];
+  assert.equal(decodeJpeg(new Uint8Array([...file, ...end])).width, 8, 'the hand-made file is valid');
+
+  for (let k = 1; k < 64; k++) {
+    file.push(...scan(k, 0, 13));
+    for (let al = 12; al >= 0; al--) file.push(...scan(k, al + 1, al));
+  }
+  assert.throws(() => decodeJpeg(new Uint8Array([...file, ...end])), /more than 500 progressive scans/);
+});
+
+test('rejects a second frame header', () => {
+  for (const name of ['s420', 'prog-s420']) {
+    const bytes = jpg(name);
+    const at = scansOf(bytes)[0]!;
+    // Everything before the first scan, minus SOI, holds the tables and the frame header.
+    const bad = Buffer.concat([bytes.subarray(0, at), bytes.subarray(2)]);
+    assert.throws(() => decodeJpeg(new Uint8Array(bad)), /more than one frame header/, name);
+  }
+});
+
+test('rejects a scan that names no components', () => {
+  const bytes = jpg('s420');
+  const at = scansOf(bytes)[0]!;
+  const empty = [0xff, 0xda, 0, 6, 0, 0, 63, 0];
+  const bad = Buffer.concat([bytes.subarray(0, at), Buffer.from(empty), bytes.subarray(at)]);
+  assert.throws(() => decodeJpeg(new Uint8Array(bad)), /declares 0 components/);
+});
+
+test('probe reads the size of a progressive JPEG', () => {
   assert.deepEqual(probeJpeg(jpg('progressive')), { width: 32, height: 32 });
 });
 
