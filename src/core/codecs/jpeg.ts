@@ -10,7 +10,7 @@
  * pipeline from existing.
  */
 
-import { CorruptImageError, ImageTooLargeError, InvalidOptionError, UnsupportedFormatError } from '../errors.ts';
+import { CorruptImageError, ImageTooLargeError, InvalidOptionError, SImgError, UnsupportedFormatError } from '../errors.ts';
 import { createImage, DEFAULT_MAX_PIXELS, type RawImage, type RGBA } from '../image.ts';
 import { forwardDct, inverseDct } from './jpeg-dct.ts';
 import { blockSizeFor, inverseDctScaled, type BlockSize } from './jpeg-dct-scaled.ts';
@@ -120,6 +120,11 @@ export function encodeJpeg(image: RawImage, options: JpegEncodeOptions = {}): Ui
 
   if (!Number.isInteger(quality) || quality < 1 || quality > 100) {
     throw new InvalidOptionError('jpeg.quality', quality, 'must be an integer from 1 to 100');
+  }
+
+  // 16-bit size fields: anything larger wraps, and the file is written broken.
+  if (Math.max(image.width, image.height) > 65535) {
+    throw new SImgError('ENCODE_FAILED', `JPEG cannot store ${image.width}x${image.height}: the limit is 65535 per side.`);
   }
 
   const luma = scaleQuantTable(QUANT_LUMA, quality);

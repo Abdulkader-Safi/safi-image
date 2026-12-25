@@ -425,3 +425,12 @@ test('a TIFF with an absurd sample count is refused', async () => {
   }
   await rejects(() => decode(tiff), 'UNSUPPORTED_FORMAT');
 });
+
+test('an image longer than 65535 is stored correctly or refused, never wrapped', async () => {
+  const tall = createImage(2, 70000, [10, 20, 30, 255]);
+  for (const format of ['jpeg', 'gif'] as const) await rejects(() => encode(tall, format), 'ENCODE_FAILED');
+  for (const format of ['png', 'bmp', 'tiff'] as const) {
+    const back = await decode(await encode(tall, format));
+    assert.deepEqual([back.width, back.height], [2, 70000], format);
+  }
+});

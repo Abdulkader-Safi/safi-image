@@ -11,7 +11,7 @@
  * animation needs the whole frame-disposal state machine, which is a feature, not a tweak.
  */
 
-import { CorruptImageError, ImageTooLargeError, InvalidOptionError } from '../errors.ts';
+import { CorruptImageError, ImageTooLargeError, InvalidOptionError, SImgError } from '../errors.ts';
 import { createImage, DEFAULT_MAX_PIXELS, type RawImage } from '../image.ts';
 
 /** Block introducers. */
@@ -93,6 +93,11 @@ export function encodeGif(image: RawImage, options: GifEncodeOptions = {}): Uint
 
   if (!Number.isInteger(colors) || colors < 2 || colors > 256) {
     throw new InvalidOptionError('gif.colors', colors, 'must be an integer from 2 to 256');
+  }
+
+  // 16-bit size fields: anything larger wraps, and the file is written broken.
+  if (Math.max(image.width, image.height) > 65535) {
+    throw new SImgError('ENCODE_FAILED', `GIF cannot store ${image.width}x${image.height}: the limit is 65535 per side.`);
   }
 
   // GIF alpha is one bit, so transparency costs a whole palette entry. Decide up front:

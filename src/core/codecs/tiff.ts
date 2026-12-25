@@ -707,14 +707,14 @@ function writeTiff(image: RawImage, compression: 'none' | 'lzw'): Uint8Array {
 
   // Tags must appear in ascending order, which the spec requires and some readers enforce.
   const tags: [number, number, number][] = [
-    [Tag.ImageWidth, 3, width],
-    [Tag.ImageLength, 3, height],
+    [Tag.ImageWidth, 4, width], // LONG: a SHORT wraps past 65535
+    [Tag.ImageLength, 4, height],
     [Tag.BitsPerSample, 3, 8], // count > 1: patched to an offset below
     [Tag.Compression, 3, compression === 'lzw' ? Compression.Lzw : Compression.None],
     [Tag.Photometric, 3, Photometric.Rgb],
     [Tag.StripOffsets, 4, 0], // patched once the layout is known
     [Tag.SamplesPerPixel, 3, samplesPerPixel],
-    [Tag.RowsPerStrip, 3, height], // one strip
+    [Tag.RowsPerStrip, 4, height], // one strip
     [Tag.StripByteCounts, 4, strip.length],
   ];
   if (alpha) tags.push([Tag.ExtraSamples, 3, 2]); // unassociated: non-premultiplied
@@ -779,7 +779,18 @@ function compressLzw(input: Uint8Array): Uint8Array {
   const CLEAR = 256;
   const EOI = 257;
 
-  const out: number[] = [];
+  // Typed and grown by hand. A number[] costs several times the memory of the bytes it
+  // holds, and V8 refuses to grow one past roughly 112 million entries.
+  let out = new Uint8Array(65536);
+  let length = 0;
+  const push = (byte: number): void => {
+    if (length === out.length) {
+      const grown = new Uint8Array(out.length * 2);
+      grown.set(out);
+      out = grown;
+    }
+    out[length++] = byte;
+  };
   let buffer = 0;
   let bits = 0;
   let codeSize = 9;
@@ -789,7 +800,7 @@ function compressLzw(input: Uint8Array): Uint8Array {
     buffer = (buffer << codeSize) | code;
     bits += codeSize;
     while (bits >= 8) {
-      out.push((buffer >> (bits - 8)) & 0xff);
+      push((buffer >> (bits - 8)) & 0xff);
       bits -= 8;
     }
   };
@@ -802,8 +813,8 @@ function compressLzw(input: Uint8Array): Uint8Array {
 
   if (input.length === 0) {
     emit(EOI);
-    if (bits > 0) out.push((buffer << (8 - bits)) & 0xff);
-    return new Uint8Array(out);
+    if (bits > 0) push((buffer << (8 - bits)) & 0xff);
+    return out.slice(0, length);
   }
 
   let current = input[0]!;
@@ -849,7 +860,7 @@ function compressLzw(input: Uint8Array): Uint8Array {
   // Worth contrasting with the GIF encoder, where the identical omission broke 9 of 120
   // sizes outright: GIF sub-blocks carry no uncompressed length, so its decoder has to read
   // to the terminator and every trailing bit matters.
-  if (bits > 0) out.push((buffer << (8 - bits)) & 0xff);
+  if (bits > 0) push((buffer << (8 - bits)) & 0xff);
 
-  return new Uint8Array(out);
+  return out.slice(0, length);
 }
