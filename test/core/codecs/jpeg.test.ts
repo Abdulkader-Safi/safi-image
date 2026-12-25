@@ -229,14 +229,42 @@ test('rejects a progressive scan with impossible parameters', () => {
   }
 });
 
-test('refuses a progressive JPEG with an absurd number of scans', () => {
-  // One short scan can cover every block of a huge image, so repeating it is a cheap way to
-  // buy a lot of someone else's CPU.
+test('a progressive scan that repeats earlier work is refused', () => {
+  // Otherwise a small file can send the same scan again and again over a huge image.
   const bytes = jpg('prog-grey');
   const [first, second] = scansOf(bytes) as [number, number];
-  const scan = bytes.subarray(first, second);
-  const bomb = Buffer.concat([bytes.subarray(0, first), ...Array<Uint8Array>(501).fill(scan), bytes.subarray(first)]);
-  assert.throws(() => decodeJpeg(new Uint8Array(bomb)), /more than 500 progressive scans/);
+  const twice = Buffer.concat([bytes.subarray(0, second), bytes.subarray(first)]);
+  assert.throws(() => decodeJpeg(new Uint8Array(twice)), /repeats or skips bits/);
+});
+
+test('refuses a progressive JPEG with an absurd number of scans', () => {
+  // Every scan here is legal: one coefficient, one more bit each time, 882 of them.
+  const scan = (k: number, ah: number, al: number): number[] =>
+    [0xff, 0xda, 0, 8, 1, 1, 0, k, k, (ah << 4) | al, 0x7f];
+  const table = (id: number): number[] => [0xff, 0xc4, 0, 20, id, 1, ...Array<number>(15).fill(0), 0];
+  const file = [
+    0xff, 0xd8,
+    0xff, 0xdb, 0, 67, 0, ...Array<number>(64).fill(1),
+    0xff, 0xc2, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0,
+    ...table(0x00), ...table(0x10),
+    ...scan(0, 0, 0),
+  ];
+  const end = [0xff, 0xd9];
+  assert.equal(decodeJpeg(new Uint8Array([...file, ...end])).width, 8, 'the hand-made file is valid');
+
+  for (let k = 1; k < 64; k++) {
+    file.push(...scan(k, 0, 13));
+    for (let al = 12; al >= 0; al--) file.push(...scan(k, al + 1, al));
+  }
+  assert.throws(() => decodeJpeg(new Uint8Array([...file, ...end])), /more than 500 progressive scans/);
+});
+
+test('rejects a scan that names no components', () => {
+  const bytes = jpg('s420');
+  const at = scansOf(bytes)[0]!;
+  const empty = [0xff, 0xda, 0, 6, 0, 0, 63, 0];
+  const bad = Buffer.concat([bytes.subarray(0, at), Buffer.from(empty), bytes.subarray(at)]);
+  assert.throws(() => decodeJpeg(new Uint8Array(bad)), /declares 0 components/);
 });
 
 test('probe reads the size of a progressive JPEG', () => {

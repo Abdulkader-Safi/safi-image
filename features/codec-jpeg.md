@@ -55,10 +55,12 @@ runs once they are all in, so `hintMaxLongEdge` works with no extra code. The fi
 the baseline ones put through `jpegtran -progressive`, which keeps every coefficient, so
 each pair must decode to the same pixels.
 
-Two rules are stricter than libjpeg:
+Three rules are stricter than libjpeg:
 
 - A progressive file with no `EOI` throws. Cut between two scans it would decode to a blurry
   picture that looks like a success.
+- A scan that repeats or skips bits of a coefficient throws. This caps how much work a small
+  file can ask for.
 - More than 500 scans throws. Encoders write about ten, and one short scan can cover every
   block of a huge image.
 

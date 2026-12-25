@@ -153,6 +153,8 @@ interface Component {
   pred: number;
   /** Blocks still to come with nothing new in this band. Progressive only, reset with `pred`. */
   eobRun: number;
+  /** Per coefficient, the low bits still held back, or -1 before its first scan. Progressive only. */
+  heldBits: Int8Array;
   dcTable: number;
   acTable: number;
   blocksPerLine: number;
@@ -397,6 +399,7 @@ function readSof(
       tq: bytes[o + 2]!,
       pred: 0,
       eobRun: 0,
+      heldBits: new Int8Array(64).fill(-1),
       dcTable: 0,
       acTable: 0,
       blocksPerLine: 0,
@@ -687,6 +690,8 @@ function readScan(
   scanned: Set<number>,
 ): number {
   const count = bytes[body]!;
+  // None at all would still walk every MCU, for no data: free work for a hostile file.
+  if (count < 1 || count > 4) throw new CorruptImageError(`JPEG scan declares ${count} components.`);
   if (body + 1 + count * 2 + 3 > end) throw new CorruptImageError('JPEG scan header is truncated.');
 
   // Which coefficients this scan carries, and which of their bits. Baseline carries them all
@@ -716,6 +721,16 @@ function readScan(
     c.pred = 0;
     c.eobRun = 0;
     scan.push(c);
+    if (frame.progressive) {
+      // Each scan has to pick up where the last one left off. That also bounds the work: no
+      // coefficient can be visited more than 14 times, however many scans the file holds.
+      for (let k = ss; k <= se; k++) {
+        if (c.heldBits[k] !== (ah === 0 ? -1 : ah)) {
+          throw new CorruptImageError(`JPEG progressive scan repeats or skips bits of coefficient ${k}.`);
+        }
+        c.heldBits[k] = al;
+      }
+    }
     if (!frame.progressive || ss === 0) scanned.add(id); // AC alone is not a picture
   }
 
