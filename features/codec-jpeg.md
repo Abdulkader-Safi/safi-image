@@ -17,7 +17,7 @@ The pipeline, in order:
 1. **Marker parse.** Segments framed by `FF xx`. The ones we need: `SOI`, `APPn`
    (skipped, that is EXIF and we do not preserve it — except `APP1`/EXIF gets read *only*
    for the orientation tag, see below), `DQT` (quantisation tables), `SOF0` (baseline
-   frame header: dimensions, components, sampling factors), `SOF2` (progressive — see
+   frame header: dimensions, components, sampling factors), `SOF2` (progressive, see
    below), `DHT` (Huffman tables), `SOS` (start of scan), `DRI` (restart interval), `EOI`.
 2. **Size guard** off `SOF`, before allocation.
 3. **Huffman decode** the entropy-coded data into coefficient blocks. A bit reader with
@@ -46,17 +46,23 @@ The pipeline, in order:
 
 ## Progressive JPEG
 
-Not in the baseline spec of this milestone, but **real files are progressive**. A large
-share of web-sourced JPEGs are, and a decoder that throws on them will generate bug reports
-in week one.
+Baseline shipped first and threw `UNSUPPORTED_FORMAT` on `SOF2`. A large share of JPEGs on
+the web are progressive, so that gap had to close.
 
-Options: implement progressive (successive approximation and spectral selection, a genuine
-chunk of work), or detect `SOF2` and throw a clear `UNSUPPORTED_FORMAT` saying "progressive
-JPEG is not supported yet".
+**Built:** both spectral selection and successive approximation. Only the entropy decoding
+differs from baseline. Every scan adds to the same coefficient arrays, and the inverse DCT
+runs once they are all in, so `hintMaxLongEdge` works with no extra code. The fixtures are
+the baseline ones put through `jpegtran -progressive`, which keeps every coefficient, so
+each pair must decode to the same pixels.
 
-**Ship baseline first with the clear error, then add progressive before the plugin swap
-in milestone 7.** It is a real gap and it needs to close, but it should not block the rest
-of the pipeline from existing. Track it as its own task.
+Two rules are stricter than libjpeg:
+
+- A progressive file with no `EOI` throws. Cut between two scans it would decode to a blurry
+  picture that looks like a success.
+- More than 500 scans throws. Encoders write about ten, and one short scan can cover every
+  block of a huge image.
+
+We still write baseline only.
 
 Arithmetic-coded JPEG: do not implement. Vanishingly rare, patent-shadowed history, nobody
 produces them. Clear error is fine forever.
@@ -167,6 +173,5 @@ ecosystem sits.
   feature: ImageMagick turns optimised Huffman tables on by default and we ship the
   standard ones.
 - Greyscale JPEG decodes to RGBA with R === G === B.
-- A progressive JPEG throws a clear, specific error (until progressive lands, then it
-  decodes).
+- A progressive JPEG decodes to the same pixels as its baseline twin.
 - An iPhone JPEG with orientation 6 comes out upright.

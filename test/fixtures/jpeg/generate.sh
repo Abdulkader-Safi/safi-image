@@ -79,9 +79,15 @@ magick ycck.jpg -colorspace sRGB -alpha set -depth 8 RGBA:ycck.rgba
 magick rose: -resize '24x16!' ppm:- | cjpeg -rgb -quality 95 -outfile rgb.jpg
 djpeg -ppm rgb.jpg | magick ppm:- -depth 8 RGBA:rgb.rgba
 
-# Progressive: must throw a clear error until progressive lands.
-magick -size 32x32 gradient:red-blue -interlace Plane -quality 90 progressive.jpg
-printf '%-16s %s\n' "progressive" "(no .rgba: expected to throw)"
+# Progressive, as ImageMagick writes it.
+gen progressive -size 32x32 gradient:red-blue -interlace Plane -quality 90
+# And the fixtures above, rearranged losslessly: same coefficients, so the baseline .rgba is
+# the reference and these need none of their own. jpegtran's script uses both spectral
+# selection and successive approximation.
+for name in s420 odd-17x13 grey photo; do
+  jpegtran -progressive -outfile "prog-${name}.jpg" "${name}.jpg"
+done
+jpegtran -progressive -restart 2B -outfile prog-restart.jpg restart.jpg
 
 echo
 echo "regenerated. commit the .jpg and .rgba files."
