@@ -3,14 +3,19 @@
  * features/max-long-edge.md.
  */
 
-import { InvalidOptionError } from '../errors.ts';
-import { createImage, type RawImage, type RGBA } from '../image.ts';
+import { ImageTooLargeError, InvalidOptionError } from '../errors.ts';
+import { createImage, DEFAULT_MAX_PIXELS, type RawImage, type RGBA } from '../image.ts';
 import { crop } from './crop.ts';
 import { resampleTo, type Resampling, assertResampling } from './resample.ts';
 
 /** The plugin's existing limits. */
 const MIN_SIZE = 1;
 const MAX_SIZE = 20000;
+/**
+ * The longest edge we will derive from the other one. Above MAX_SIZE, because narrowing a
+ * 40000px-tall screenshot is legitimate, but bounded: the resampler plans every row.
+ */
+const MAX_DERIVED = 1_000_000;
 
 /** Shared with rotate's fill and the encoder's alpha compositing. One rule to learn. */
 const DEFAULT_BACKGROUND: RGBA = [255, 255, 255, 255];
@@ -60,6 +65,14 @@ export function resize(image: RawImage, options: ResizeOptions): RawImage {
   }
   if (width === image.width && height === image.height) {
     return { width, height, data: image.data.slice() };
+  }
+
+  // width: 20000 on a 10x20000 image derives a height of 40 million, which kills the process
+  // with an out-of-memory abort no try/catch can see.
+  if (width * height > DEFAULT_MAX_PIXELS) throw new ImageTooLargeError(width, height, DEFAULT_MAX_PIXELS);
+  if (Math.max(width, height) > MAX_DERIVED) {
+    const name = width > height ? 'width' : 'height';
+    throw new InvalidOptionError(`resize.${name}`, Math.max(width, height), `derived from the aspect ratio must be at most ${MAX_DERIVED}`);
   }
 
   if (options.width !== undefined && options.height !== undefined) {
@@ -130,7 +143,20 @@ function contain(
 /** Scale to fill the box, centre-crop the overflow. Output is exactly width x height. */
 function cover(image: RawImage, width: number, height: number, resampling: Resampling): RawImage {
   const scale = Math.max(width / image.width, height / image.height);
-  const scaled = resampleTo(image, floorAt1(image.width * scale), floorAt1(image.height * scale), resampling);
+  const fullWidth = floorAt1(image.width * scale);
+  const fullHeight = floorAt1(image.height * scale);
+
+  // A 1x20000 strip covering 1000x1000 would scale to 1000x20,000,000 first. Crop such a
+  // source before scaling. Only then, because cropping first rounds the window to whole
+  // SOURCE pixels, which on a small image being enlarged is a visible shift.
+  if (fullWidth * fullHeight > DEFAULT_MAX_PIXELS || Math.max(fullWidth, fullHeight) > MAX_DERIVED) {
+    const w = Math.min(image.width, floorAt1(width / scale));
+    const h = Math.min(image.height, floorAt1(height / scale));
+    const window = { x: Math.floor((image.width - w) / 2), y: Math.floor((image.height - h) / 2), width: w, height: h };
+    return resampleTo(crop(image, window), width, height, resampling);
+  }
+
+  const scaled = resampleTo(image, fullWidth, fullHeight, resampling);
 
   // Reuses crop rather than duplicating the rectangle copy.
   return crop(scaled, {

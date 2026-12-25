@@ -72,6 +72,13 @@ magick qsource.jpg -quality 82 -sampling-factor 2x2 -define jpeg:optimize-coding
 magick qsource.jpg -quality 20 -sampling-factor 2x2 -define jpeg:optimize-coding=false qref-20.jpg
 printf '%-16s %s\n' "qsource/qref" "$(stat -f%z qref-82.jpg) bytes at q82, $(stat -f%z qref-20.jpg) at q20"
 
+# Adobe colour models: YCCK (what print tools write for CMYK) and plain RGB. Ignoring the
+# APP14 transform byte decodes both to the wrong colours with no error.
+magick rose: -resize '24x16!' -colorspace CMYK -quality 95 -strip ycck.jpg
+magick ycck.jpg -colorspace sRGB -alpha set -depth 8 RGBA:ycck.rgba
+magick rose: -resize '24x16!' ppm:- | cjpeg -rgb -quality 95 -outfile rgb.jpg
+djpeg -ppm rgb.jpg | magick ppm:- -depth 8 RGBA:rgb.rgba
+
 # Progressive: must throw a clear error until progressive lands.
 magick -size 32x32 gradient:red-blue -interlace Plane -quality 90 progressive.jpg
 printf '%-16s %s\n' "progressive" "(no .rgba: expected to throw)"

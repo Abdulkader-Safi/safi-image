@@ -147,3 +147,10 @@ function assertDimension(value: number, name: 'width' | 'height'): void {
     throw new InvalidOptionError(name, value, 'must be an integer >= 1');
   }
 }
+
+/** One uint32 per pixel, for code that moves pixels without reading channels. */
+export function pixelsOf(data: Uint8ClampedArray): Uint32Array {
+  // A caller's view may start off a 4-byte boundary, which Uint32Array refuses.
+  const aligned = data.byteOffset % 4 === 0 ? data : data.slice();
+  return new Uint32Array(aligned.buffer, aligned.byteOffset, aligned.length >> 2);
+}

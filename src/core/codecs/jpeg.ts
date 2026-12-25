@@ -10,7 +10,7 @@
  * pipeline from existing.
  */
 
-import { CorruptImageError, ImageTooLargeError, InvalidOptionError, UnsupportedFormatError } from '../errors.ts';
+import { CorruptImageError, ImageTooLargeError, InvalidOptionError, SImgError, UnsupportedFormatError } from '../errors.ts';
 import { createImage, DEFAULT_MAX_PIXELS, type RawImage, type RGBA } from '../image.ts';
 import { forwardDct, inverseDct } from './jpeg-dct.ts';
 import { blockSizeFor, inverseDctScaled, type BlockSize } from './jpeg-dct-scaled.ts';
@@ -60,8 +60,8 @@ const DEFAULT_QUALITY = 82;
 // --- public --------------------------------------------------------------------------
 
 /** Read dimensions from the frame header without decoding the scan. */
-export function probeJpeg(bytes: Uint8Array): { width: number; height: number } {
-  const frame = readFrame(bytes, true);
+export function probeJpeg(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): { width: number; height: number } {
+  const frame = readFrame(bytes, true, maxPixels);
   return { width: frame.width, height: frame.height };
 }
 
@@ -77,6 +77,8 @@ export interface JpegDecodeOptions {
    * throwing most of the result away.
    */
   hintMaxLongEdge?: number;
+  /** Refuse a frame larger than this. */
+  maxPixels?: number;
 }
 
 /**
@@ -86,7 +88,7 @@ export interface JpegDecodeOptions {
  * @throws {CorruptImageError} for a malformed or truncated file
  */
 export function decodeJpeg(bytes: Uint8Array, options: JpegDecodeOptions = {}): RawImage {
-  const frame = readFrame(bytes, false, options.hintMaxLongEdge);
+  const frame = readFrame(bytes, false, options.maxPixels ?? DEFAULT_MAX_PIXELS, options.hintMaxLongEdge);
   const { width, height, components } = frame;
 
   for (const c of components) upsample(c, frame);
@@ -95,7 +97,8 @@ export function decodeJpeg(bytes: Uint8Array, options: JpegDecodeOptions = {}): 
   if (components.length === 1) {
     greyToRgba(components[0]!.pixels!, image);
   } else if (components.length === 3) {
-    ycbcrToRgba(components, image);
+    if (isRgb(frame)) rgbToRgba(components, image);
+    else ycbcrToRgba(components, image);
   } else {
     // 4 components: CMYK or YCCK, from print workflows, and usually Adobe-inverted.
     // Converted naively and without colour management, per the spec -- a wrong-ish colour
@@ -117,6 +120,11 @@ export function encodeJpeg(image: RawImage, options: JpegEncodeOptions = {}): Ui
 
   if (!Number.isInteger(quality) || quality < 1 || quality > 100) {
     throw new InvalidOptionError('jpeg.quality', quality, 'must be an integer from 1 to 100');
+  }
+
+  // 16-bit size fields: anything larger wraps, and the file is written broken.
+  if (Math.max(image.width, image.height) > 65535) {
+    throw new SImgError('ENCODE_FAILED', `JPEG cannot store ${image.width}x${image.height}: the limit is 65535 per side.`);
   }
 
   const luma = scaleQuantTable(QUANT_LUMA, quality);
@@ -172,8 +180,10 @@ interface Frame {
   mcusPerLine: number;
   mcusPerColumn: number;
   components: Component[];
-  /** From an Adobe APP14 marker: 0 = CMYK/RGB, 1 = YCbCr, 2 = YCCK. */
+  /** From an Adobe APP14 marker: 0 = CMYK/RGB, 1 = YCbCr, 2 = YCCK. -1 without one. */
   adobeTransform: number;
+  /** A JFIF file is YCbCr by definition, whatever else it says. */
+  jfif: boolean;
 }
 
 /**
@@ -181,7 +191,7 @@ interface Frame {
  * the scan -- so a caller sizing a preview does not need a decoder that can read it, and
  * probe works on progressive files that decode does not.
  */
-function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame {
+function readFrame(bytes: Uint8Array, headerOnly: boolean, maxPixels: number, hint?: number): Frame {
   if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== Marker.SOI) {
     throw new CorruptImageError('Not a JPEG: missing the SOI marker.');
   }
@@ -192,6 +202,7 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame
   let frame: Frame | undefined;
   let restartInterval = 0;
   let adobeTransform = -1;
+  let jfif = false;
   /** Which components a scan has actually covered, so a file missing one is caught. */
   const scanned = new Set<number>();
 
@@ -225,13 +236,17 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame
       case Marker.SOF0:
       case Marker.SOF1:
       case Marker.SOF2:
-        frame = readSof(bytes, body, end, marker === Marker.SOF2, adobeTransform);
+        frame = readSof(bytes, body, end, marker === Marker.SOF2, maxPixels);
         if (headerOnly) return frame;
         if (frame.progressive) {
           throw new UnsupportedFormatError(
             bytes,
             'Progressive JPEG is not supported yet; only baseline JPEG can be decoded.',
           );
+        }
+        // Here and not in readSof, so that a probe allocates nothing.
+        for (const c of frame.components) {
+          c.coefficients = new Int16Array(c.blocksPerLineForMcu * c.blocksPerColumnForMcu * 64);
         }
         break;
 
@@ -247,11 +262,14 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame
         restartInterval = readU16(bytes, body);
         break;
 
+      case Marker.APP0:
+        if (String.fromCharCode(...bytes.subarray(body, Math.min(end, body + 5))) === 'JFIF\0') jfif = true;
+        break;
+
       case Marker.APP0 + 14: // APP14
-        // "Adobe" then a version, flags, and the colour transform in the last byte.
-        if (length >= 13 && String.fromCharCode(...bytes.subarray(body, body + 5)) === 'Adobe') {
-          adobeTransform = bytes[body + 9]!;
-          if (frame !== undefined) frame.adobeTransform = adobeTransform;
+        // "Adobe", a 2-byte version, two 2-byte flag words, then the colour transform.
+        if (length >= 14 && String.fromCharCode(...bytes.subarray(body, body + 5)) === 'Adobe') {
+          adobeTransform = bytes[body + 11]!;
         }
         break;
 
@@ -262,6 +280,7 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame
         // own scan. Stopping at the first one decodes the luma and leaves both chroma
         // planes at zero -- a green image. Keep walking until EOI.
         at = readScan(bytes, body, end, frame, dcTables, acTables, restartInterval, scanned);
+        at = nextMarker(bytes, at);
         continue;
       }
 
@@ -274,6 +293,8 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame
 
   if (frame === undefined) throw new CorruptImageError('JPEG has no frame header.');
   if (scanned.size === 0) throw new CorruptImageError('JPEG has no scan data.');
+  frame.adobeTransform = adobeTransform;
+  frame.jfif = jfif;
 
   // Decided ONCE, here, before any block is transformed: every component must be scaled by
   // the same factor or the chroma planes stop lining up with the luma. Chosen from the
@@ -305,13 +326,27 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame
   return frame;
 }
 
+/**
+ * Skip stray bytes between a finished scan and the next marker. Every pixel is already
+ * decoded by then, and libjpeg only warns about them.
+ */
+function nextMarker(bytes: Uint8Array, at: number): number {
+  for (; at < bytes.length; at++) {
+    const code = bytes[at + 1];
+    if (bytes[at] !== 0xff || code === undefined) continue;
+    const isMarker = code !== 0x00 && code !== 0xff && !(code >= 0xd0 && code <= 0xd7);
+    if (isMarker) return at;
+  }
+  return at;
+}
+
 /** SOF: dimensions, components, sampling factors. */
 function readSof(
   bytes: Uint8Array,
   body: number,
   end: number,
   progressive: boolean,
-  adobeTransform: number,
+  maxPixels: number,
 ): Frame {
   if (body + 6 > end) throw new CorruptImageError('JPEG frame header is truncated.');
 
@@ -329,8 +364,8 @@ function readSof(
   }
   // Before allocation, not after: two bytes of header can ask for 65535x65535, which is
   // 17 GB of RGBA from a file that fits in a tweet.
-  if (width * height > DEFAULT_MAX_PIXELS) {
-    throw new ImageTooLargeError(width, height, DEFAULT_MAX_PIXELS);
+  if (width * height > maxPixels) {
+    throw new ImageTooLargeError(width, height, maxPixels);
   }
   if (count < 1 || body + 6 + count * 3 > end) {
     throw new CorruptImageError('JPEG frame header component list is truncated.');
@@ -377,10 +412,9 @@ function readSof(
     c.blocksPerColumn = Math.ceil((Math.ceil(height / 8) * c.v) / maxV);
     c.blocksPerLineForMcu = mcusPerLine * c.h;
     c.blocksPerColumnForMcu = mcusPerColumn * c.v;
-    c.coefficients = new Int16Array(c.blocksPerLineForMcu * c.blocksPerColumnForMcu * 64);
   }
 
-  return { width, height, progressive, maxH, maxV, mcusPerLine, mcusPerColumn, components, adobeTransform };
+  return { width, height, progressive, maxH, maxV, mcusPerLine, mcusPerColumn, components, adobeTransform: -1, jfif: false };
 }
 
 /** DQT: one or more quantisation tables, in zig-zag order. */
@@ -443,6 +477,8 @@ interface HuffmanTable {
   /** valoffset[l] + code indexes straight into values. */
   valoffset: Int32Array;
   values: Uint8Array;
+  /** By the next 8 bits: (length << 8) | value, or 0 when the code is longer than 8. */
+  fast: Uint16Array;
 }
 
 function buildHuffman(spec: HuffmanSpec): HuffmanTable {
@@ -466,7 +502,19 @@ function buildHuffman(spec: HuffmanSpec): HuffmanTable {
   // reaching here at all means the bitstream is not valid for this table.
   maxcode[17] = 0xfffff;
 
-  return { maxcode, valoffset, values: spec.values };
+  // Filled by running the sequential decode on every 8-bit prefix, so the two cannot differ.
+  const fast = new Uint16Array(256);
+  for (let bits = 0; bits < 256; bits++) {
+    for (let l = 1; l <= 8; l++) {
+      const prefix = bits >> (8 - l);
+      if (prefix > maxcode[l]!) continue;
+      const value = spec.values[prefix + valoffset[l]!];
+      if (value !== undefined) fast[bits] = (l << 8) | value;
+      break;
+    }
+  }
+
+  return { maxcode, valoffset, values: spec.values, fast };
 }
 
 /**
@@ -478,8 +526,6 @@ function buildHuffman(spec: HuffmanSpec): HuffmanTable {
 class BitReader {
   private buf = 0;
   private count = 0;
-  /** Set once a marker is met, so the caller can tell "scan ended" from "file ended". */
-  markerHit = false;
   at: number;
   private readonly bytes: Uint8Array;
 
@@ -490,12 +536,38 @@ class BitReader {
     this.at = at;
   }
 
+  /**
+   * Top the buffer up with whole data bytes. Stops at a marker or the end of the file and
+   * leaves both to readBit, which owns those rules.
+   */
+  private fill(): void {
+    while (this.count <= 24) {
+      const byte = this.bytes[this.at];
+      if (byte === undefined) return;
+      if (byte === 0xff) {
+        if (this.bytes[this.at + 1] !== 0x00) return;
+        this.at++;
+      }
+      this.at++;
+      this.buf = (this.buf << 8) | byte;
+      this.count += 8;
+    }
+  }
+
+  /** Hand back whole bytes that fill() read and nobody used, so `at` is exact again. */
+  align(): void {
+    while (this.count >= 8) {
+      this.count -= 8;
+      this.at -= this.bytes[this.at - 1] === 0x00 && this.bytes[this.at - 2] === 0xff ? 2 : 1;
+    }
+  }
+
   readBit(): number {
     if (this.count === 0) {
       if (this.at >= this.bytes.length) {
         throw new CorruptImageError('JPEG scan data ended mid-symbol: the file is truncated.');
       }
-      let byte = this.bytes[this.at++]!;
+      const byte = this.bytes[this.at++]!;
 
       if (byte === 0xff) {
         const next = this.bytes[this.at];
@@ -506,11 +578,10 @@ class BitReader {
           // than the MCU count claims.
           throw new CorruptImageError('JPEG hit a restart marker mid-symbol.');
         } else {
-          // Any other marker ends the scan. Real encoders pad the last byte, so a decoder
-          // that treats this as data reads a few bits of the EOI marker as coefficients.
-          this.markerHit = true;
-          this.at--;
-          byte = 0;
+          // Any other marker ends the scan, and a complete scan never asks for a bit past
+          // it. Feeding zeros instead would turn a cut-off file into a grey half-image that
+          // looks like a success and gets saved over the original.
+          throw new CorruptImageError('JPEG scan stops at a marker before its last block: the file is truncated.');
         }
       }
 
@@ -524,6 +595,12 @@ class BitReader {
 
   /** Read `n` bits as an unsigned integer, most significant first. */
   receive(n: number): number {
+    if (this.count < n) this.fill();
+    // A corrupt table can ask for more than the 16 bits JPEG allows; that overflows the mask.
+    if (n <= 16 && this.count >= n) {
+      this.count -= n;
+      return (this.buf >>> this.count) & ((1 << n) - 1);
+    }
     let v = 0;
     for (let i = 0; i < n; i++) v = (v << 1) | this.readBit();
     return v;
@@ -541,6 +618,14 @@ class BitReader {
   }
 
   decode(table: HuffmanTable): number {
+    if (this.count < 8) this.fill();
+    if (this.count >= 8) {
+      const hit = table.fast[(this.buf >>> (this.count - 8)) & 0xff]!;
+      if (hit !== 0) {
+        this.count -= hit >> 8;
+        return hit & 0xff;
+      }
+    }
     let code = this.readBit();
     let l = 1;
     while (code > table.maxcode[l]!) {
@@ -559,8 +644,8 @@ class BitReader {
    * and any bits left over from the last symbol are padding.
    */
   restart(): void {
+    this.align();
     this.count = 0;
-    this.markerHit = false;
 
     const next = this.bytes[this.at + 1];
     if (this.bytes[this.at] !== 0xff || next === undefined || next < 0xd0 || next > 0xd7) {
@@ -619,6 +704,7 @@ function readScan(
     decodeMcus(reader, scan, frame, dcTables, acTables, restartInterval);
   }
 
+  reader.align();
   return reader.at;
 }
 
@@ -943,6 +1029,24 @@ function ycbcrToRgba(components: Component[], image: RawImage): void {
   }
 }
 
+/** Is this 3-component file already RGB? The same rules, in the same order, as libjpeg. */
+function isRgb({ jfif, adobeTransform, components }: Frame): boolean {
+  if (jfif) return false;
+  if (adobeTransform >= 0) return adobeTransform === 0;
+  return String.fromCharCode(...components.map((c) => c.id)) === 'RGB';
+}
+
+function rgbToRgba(components: Component[], image: RawImage): void {
+  const [r, g, b] = [components[0]!.pixels!, components[1]!.pixels!, components[2]!.pixels!];
+  const { data } = image;
+  for (let i = 0, o = 0; i < r.length; i++, o += 4) {
+    data[o] = r[i]!;
+    data[o + 1] = g[i]!;
+    data[o + 2] = b[i]!;
+    data[o + 3] = 255;
+  }
+}
+
 function greyToRgba(y: Uint8ClampedArray, image: RawImage): void {
   const { data } = image;
   for (let i = 0, o = 0; i < y.length; i++, o += 4) {
@@ -950,6 +1054,8 @@ function greyToRgba(y: Uint8ClampedArray, image: RawImage): void {
     data[o + 3] = 255;
   }
 }
+
+const clamp = (v: number): number => (v < 0 ? 0 : v > 255 ? 255 : v);
 
 /**
  * CMYK and YCCK, from print workflows. Converted naively and without colour management,
@@ -970,13 +1076,13 @@ function cmykToRgba(components: Component[], adobeTransform: number, image: RawI
     let ye: number;
 
     if (adobeTransform === 2) {
-      // YCCK: the first three channels are YCbCr and convert as usual.
+      // YCCK: the first three channels convert to RGB as usual, and CMY is its complement.
       const luma = c0[i]!;
       const cb = c1[i]!;
       const cr = c2[i]!;
-      c = luma + CR_R[cr]!;
-      m = luma + ((CB_G[cb]! + CR_G[cr]!) >> SCALEBITS);
-      ye = luma + CB_B[cb]!;
+      c = 255 - clamp(luma + CR_R[cr]!);
+      m = 255 - clamp(luma + ((CB_G[cb]! + CR_G[cr]!) >> SCALEBITS));
+      ye = 255 - clamp(luma + CB_B[cb]!);
     } else {
       c = c0[i]!;
       m = c1[i]!;
@@ -1099,16 +1205,15 @@ class BitWriter {
   }
 
   write(v: number, bits: number): void {
-    for (let i = bits - 1; i >= 0; i--) {
-      this.buf = (this.buf << 1) | ((v >> i) & 1);
-      if (++this.count === 8) {
-        this.byte(this.buf & 0xff);
-        // The mirror of the decoder's unstuffing: a literal 0xff inside entropy data must
-        // be followed by 0x00, or every decoder reads it as a marker.
-        if ((this.buf & 0xff) === 0xff) this.byte(0x00);
-        this.buf = 0;
-        this.count = 0;
-      }
+    this.buf = (this.buf << bits) | (v & ((1 << bits) - 1));
+    this.count += bits;
+    while (this.count >= 8) {
+      this.count -= 8;
+      const byte = (this.buf >> this.count) & 0xff;
+      this.byte(byte);
+      // The mirror of the decoder's unstuffing: a literal 0xff inside entropy data must
+      // be followed by 0x00, or every decoder reads it as a marker.
+      if (byte === 0xff) this.byte(0x00);
     }
   }
 

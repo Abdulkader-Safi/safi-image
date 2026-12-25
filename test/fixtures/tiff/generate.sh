@@ -74,6 +74,10 @@ gen multistrip -size 32x64 plasma:fractal -depth 8 -alpha off -compress None -de
 # never exercised and can be deleted with every test still passing. 60 leaves 4.
 gen multistrip-odd -size 32x60 plasma:fractal -depth 8 -alpha off -compress None -define tiff:rows-per-strip=8
 
+# 16-bit LZW with predictor 2: ImageMagick's default for `-depth 16 -compress lzw`.
+gen rgb16-lzw-pred -size 16x16 plasma:fractal -depth 16 -alpha off -compress LZW -define tiff:predictor=2 -define tiff:endian=lsb
+gen rgb16-be-lzw-pred -size 16x16 plasma:fractal -depth 16 -alpha off -compress LZW -define tiff:predictor=2 -define tiff:endian=msb
+
 # Multi-page: we decode page 0 and ignore the rest, deliberately.
 magick -size 16x16 xc:red -size 16x16 xc:lime multipage.tif
 magick 'multipage.tif[0]' -depth 8 RGBA:multipage.rgba

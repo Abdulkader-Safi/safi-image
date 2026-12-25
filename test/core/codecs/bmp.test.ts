@@ -306,3 +306,38 @@ test('ImageMagick can read what we write', () => {
   assert.equal(view.getUint16(28, true), 24, '24-bit');
   assert.equal(view.getUint32(30, true), 0, 'BI_RGB');
 });
+
+/** A 4x4 solid red 16-bit BMP, built by hand with the given DIB header size. */
+function red16(dibSize: number, compression: number, masks: number[], pixel: number): Uint8Array {
+  const dataAt = 14 + Math.max(dibSize, 40 + masks.length * 4);
+  const out = new Uint8Array(dataAt + 4 * 8);
+  const view = new DataView(out.buffer);
+  out.set([0x42, 0x4d]);
+  view.setUint32(10, dataAt, true);
+  view.setUint32(14, dibSize, true);
+  view.setInt32(18, 4, true);
+  view.setInt32(22, 4, true);
+  view.setUint16(26, 1, true);
+  view.setUint16(28, 16, true);
+  view.setUint32(30, compression, true);
+  masks.forEach((m, i) => view.setUint32(54 + i * 4, m, true));
+  for (let i = 0; i < 16; i++) view.setUint16(dataAt + i * 2, pixel, true);
+  return out;
+}
+
+const allRed = (bytes: Uint8Array): void => {
+  const { data } = decodeBmp(bytes);
+  for (let i = 0; i < data.length; i += 4) assert.deepEqual([...data.subarray(i, i + 4)], [255, 0, 0, 255]);
+};
+
+test('16-bit BI_RGB defaults to 5-5-5', () => allRed(red16(40, 0, [], 0x7c00)));
+
+for (const dibSize of [40, 52, 56]) {
+  test(`bitfield masks are read from the right place with a ${dibSize}-byte header`, () => {
+    allRed(red16(dibSize, 3, [0xf800, 0x07e0, 0x001f, 0], 0xf800));
+  });
+}
+
+test('a BMP that ends before its masks is corrupt, not a RangeError', () => {
+  assert.throws(() => probeBmp(red16(40, 3, [], 0).subarray(0, 54)), CorruptImageError);
+});

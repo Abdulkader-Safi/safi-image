@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { decode, encode } from '../../src/core/dispatch.ts';
+import { decode, encode, probe } from '../../src/core/dispatch.ts';
 import { SImgError } from '../../src/core/errors.ts';
 import { createImage, type RawImage } from '../../src/core/image.ts';
 import { maxLongEdge as capLongEdge } from '../../src/core/transform/resize.ts';
@@ -11,6 +11,7 @@ import { decodeJpeg, encodeJpeg, readExifOrientation } from '../../src/core/code
 import { rotate90 } from '../../src/core/transform/rotate90.ts';
 import { encodePng } from '../../src/core/codecs/png.ts';
 import type { Format } from '../../src/core/formats.ts';
+import { ColourType, png } from './codecs/png-fixtures.ts';
 
 // features/decode.md and features/encode.md. Two views of one dispatch table: sniff the
 // format, guard the size, call the codec. The interesting code here is the boundary --
@@ -373,5 +374,85 @@ test('the sniffer and the codecs agree: each encoder emits bytes its own signatu
   for (const [format, bytes] of cases) {
     const round = await decode(bytes);
     assert.ok(round.width === 4, `${format} decoded back through the sniffer`);
+  }
+});
+
+// --- hostile headers ----------------------------------------------------------------------
+
+/** A JPEG header with its declared size overwritten. */
+function jpegClaiming(width: number, height: number): Uint8Array {
+  const bytes = read('jpeg/s420.jpg');
+  const sof = bytes.findIndex((b, i) => b === 0xff && bytes[i + 1] === 0xc0);
+  new DataView(bytes.buffer).setUint16(sof + 5, height);
+  new DataView(bytes.buffer).setUint16(sof + 7, width);
+  return bytes;
+}
+
+test('probing a JPEG allocates no pixel memory', () => {
+  const bytes = jpegClaiming(11000, 11000);
+  const before = process.memoryUsage().arrayBuffers;
+  assert.deepEqual(probe(bytes), { width: 11000, height: 11000 });
+  assert.ok(process.memoryUsage().arrayBuffers - before < 1_000_000);
+});
+
+test('raising maxPixels works for the codecs that check it themselves', async () => {
+  const jpeg = jpegClaiming(12000, 12000);
+  await rejects(() => decode(jpeg), 'IMAGE_TOO_LARGE');
+  // Past the guard and into a scan that is far too short for the size it claims.
+  await rejects(() => decode(jpeg, { maxPixels: 1e9 }), 'CORRUPT_IMAGE');
+});
+
+test('a PNG that inflates past its declared size is refused', async () => {
+  const bomb = png({ width: 1, height: 1, bitDepth: 8, colourType: ColourType.Greyscale, scanlines: new Uint8Array(1_000_000) });
+  await rejects(() => decode(bomb, { maxPixels: 1 }), 'CORRUPT_IMAGE');
+});
+
+test('a GIF frame larger than the cap is refused, whatever its screen says', async () => {
+  const gif = new Uint8Array([
+    ...new TextEncoder().encode('GIF89a'), 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 255, 255, 255,
+    0x2c, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 2, 0,
+  ]);
+  await rejects(() => decode(gif), 'IMAGE_TOO_LARGE');
+});
+
+test('a TIFF with an absurd sample count is refused', async () => {
+  const tiff = read('tiff/rgb-none.tif');
+  const view = new DataView(tiff.buffer);
+  const ifd = view.getUint32(4, true);
+  for (let i = 0; i < view.getUint16(ifd, true); i++) {
+    const entry = ifd + 2 + i * 12;
+    if (view.getUint16(entry, true) === 277) view.setUint16(entry + 8, 65535, true);
+  }
+  await rejects(() => decode(tiff), 'UNSUPPORTED_FORMAT');
+});
+
+test('an image longer than 65535 is stored correctly or refused, never wrapped', async () => {
+  const tall = createImage(2, 70000, [10, 20, 30, 255]);
+  for (const format of ['jpeg', 'gif'] as const) await rejects(() => encode(tall, format), 'ENCODE_FAILED');
+  for (const format of ['png', 'bmp', 'tiff'] as const) {
+    const back = await decode(await encode(tall, format));
+    assert.deepEqual([back.width, back.height], [2, 70000], format);
+  }
+});
+
+test('a header that points outside the file is CORRUPT_IMAGE, not a RangeError', async () => {
+  const bad = read('png/rgba8.png');
+  new DataView(bad.buffer).setUint32(8, 0xfffffff0);
+  assert.throws(() => probe(bad), { name: 'CorruptImageError' });
+  await rejects(() => decode(bad), 'CORRUPT_IMAGE');
+});
+
+test('no single-byte damage or truncation escapes as an untyped error', async () => {
+  for (const name of ['png/rgba8.png', 'jpeg/s420.jpg', 'gif/basic.gif', 'bmp/rgb565.bmp', 'tiff/rgb-lzw.tif']) {
+    const clean = read(name);
+    for (let i = 0; i < Math.min(clean.length, 220); i++) {
+      const flipped = clean.slice();
+      flipped[i] = 0xff;
+      for (const bytes of [flipped, clean.slice(0, i)]) {
+        await decode(bytes, { maxPixels: 1e6 }).catch((e: unknown) => {
+          assert.ok(e instanceof SImgError, `${name} at byte ${i}: ${String(e)}`);
+        });
+      }
+    }
   }
 });

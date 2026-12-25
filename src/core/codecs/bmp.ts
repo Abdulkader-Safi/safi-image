@@ -200,7 +200,10 @@ function readHeader(bytes: Uint8Array): Header {
   // BI_BITFIELDS is NOT the exotic case codec-bmp.md assumed: it is what ImageMagick
   // writes for every 32-bit BMP, alongside a BITMAPV5HEADER.
   if (header.compression !== Compression.Rgb) {
-    header.masks = readMasks(view, dibSize);
+    header.masks = readMasks(view, dibSize, header.compression);
+  } else if (header.bpp === 16) {
+    // BI_RGB at 16bpp has no masks in the file: the format fixes them at 5-5-5.
+    header.masks = { red: 0x7c00, green: 0x03e0, blue: 0x001f };
   }
 
   if (header.paletteSize === 0 && header.bpp <= 8) {
@@ -211,17 +214,18 @@ function readHeader(bytes: Uint8Array): Header {
 }
 
 /**
- * Where the channel masks live depends on the header. A V4/V5 header carries them at a
- * fixed offset; a plain INFOHEADER puts them immediately after itself.
+ * The channel masks sit 40 bytes into the DIB header, always: inside it from V2 (52 bytes)
+ * up, and immediately after a plain 40-byte INFOHEADER, which is the same place.
  */
-function readMasks(view: DataView, dibSize: number): Masks {
-  const at = dibSize >= 108 ? FILE_HEADER + 40 : FILE_HEADER + dibSize;
+function readMasks(view: DataView, dibSize: number, compression: number): Masks {
+  const at = FILE_HEADER + INFO_HEADER;
+  if (view.byteLength < at + 16) throw new CorruptImageError('BMP channel masks are truncated.');
 
   const red = view.getUint32(at, true);
   const green = view.getUint32(at + 4, true);
   const blue = view.getUint32(at + 8, true);
-  // The alpha mask only exists on V4/V5, or with BI_ALPHABITFIELDS.
-  const alpha = dibSize >= 108 ? view.getUint32(at + 12, true) : 0;
+  // The alpha mask only exists from V3 (56 bytes) up, or with BI_ALPHABITFIELDS.
+  const alpha = dibSize >= 56 || compression === Compression.AlphaBitfields ? view.getUint32(at + 12, true) : 0;
 
   if (red === 0 && green === 0 && blue === 0) {
     throw new CorruptImageError('BMP declares BI_BITFIELDS but every channel mask is zero.');

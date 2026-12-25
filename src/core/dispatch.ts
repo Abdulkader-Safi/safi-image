@@ -17,7 +17,7 @@ import { decodeJpeg, encodeJpeg, probeJpeg, readExifOrientation, type JpegEncode
 import { decodePng, encodePng, probePng } from './codecs/png.ts';
 import { decodeTiff, encodeTiff, probeTiff, type TiffEncodeOptions } from './codecs/tiff.ts';
 import { decodeWebp, encodeWebp, preloadWebp, probeWebp, type WebpEncodeOptions } from './codecs/webp.ts';
-import { ImageTooLargeError, InvalidOptionError, SImgError, UnsupportedFormatError } from './errors.ts';
+import { CorruptImageError, ImageTooLargeError, InvalidOptionError, SImgError, UnsupportedFormatError } from './errors.ts';
 import { sniff, type Format } from './formats.ts';
 import { assertValidImage, DEFAULT_MAX_PIXELS, type RawImage } from './image.ts';
 import { flip } from './transform/flip.ts';
@@ -76,7 +76,7 @@ interface Codec {
    * has to reject a hostile file before any bytes reach a WASM heap that grows in pages
    * and fails ungracefully, so probe cannot be allowed to need the module it protects.
    */
-  probe(bytes: Uint8Array): { width: number; height: number };
+  probe(bytes: Uint8Array, maxPixels?: number): { width: number; height: number };
   /**
    * Async only for WebP, whose codec arrives via dynamic import. The rest return directly.
    *
@@ -84,7 +84,7 @@ interface Codec {
    * act on it cheaply (features/fast-decode.md). decode() caps whatever comes back, so a
    * codec that ignores it is correct, just not fast.
    */
-  decode(bytes: Uint8Array, hint?: number): RawImage | Promise<RawImage>;
+  decode(bytes: Uint8Array, hint: number | undefined, maxPixels: number): RawImage | Promise<RawImage>;
   encode(image: RawImage, opts: never): Uint8Array | Promise<Uint8Array>;
   /**
    * Every option this format understands. The types above already say this, and say it
@@ -110,13 +110,24 @@ const CODECS: Partial<Record<Format, Codec>> = {
   jpeg: {
     // The only codec that can act on the hint, and the format the plugin sees most.
     probe: probeJpeg,
-    decode: (bytes, hint) => decodeJpeg(bytes, hint === undefined ? {} : { hintMaxLongEdge: hint }),
+    decode: (bytes, hint, maxPixels) =>
+      decodeJpeg(bytes, hint === undefined ? { maxPixels } : { hintMaxLongEdge: hint, maxPixels }),
     encode: encodeJpeg,
     options: ['quality', 'background'],
   },
-  gif: { probe: probeGif, decode: decodeGif, encode: encodeGif, options: ['colors', 'dither'] },
+  gif: {
+    probe: probeGif,
+    decode: (bytes, _hint, maxPixels) => decodeGif(bytes, maxPixels),
+    encode: encodeGif,
+    options: ['colors', 'dither'],
+  },
   bmp: { probe: probeBmp, decode: decodeBmp, encode: encodeBmp, options: ['background'] },
-  tiff: { probe: probeTiff, decode: decodeTiff, encode: encodeTiff, options: ['compression'] },
+  tiff: {
+    probe: probeTiff,
+    decode: (bytes, _hint, maxPixels) => decodeTiff(bytes, maxPixels),
+    encode: encodeTiff,
+    options: ['compression'],
+  },
   // No `background`: WebP has real alpha, so there is nothing to composite onto.
   webp: { probe: probeWebp, decode: decodeWebp, encode: encodeWebp, options: ['quality', 'lossless'] },
 };
@@ -140,6 +151,9 @@ export async function preload(format: Format): Promise<void> {
  * twice or assuming a scale factor -- and assuming is how you get a crop that is off by
  * 1.6x, because JPEG's DCT scaling only does powers of two.
  *
+ * The size decode() will return, so with EXIF orientation applied: a phone photo stored
+ * 4000x3000 and tagged "rotate 90" probes as 3000x4000.
+ *
  * Microseconds: it parses a header and allocates no pixel buffer.
  *
  * @throws {UnsupportedFormatError} nothing matched, or the format has no codec
@@ -149,7 +163,11 @@ export function probe(bytes: Uint8Array): { width: number; height: number } {
   const format = sniff(bytes);
   const codec = format === undefined ? undefined : CODECS[format];
   if (codec === undefined) throw new UnsupportedFormatError(bytes);
-  return codec.probe(bytes);
+  // No cap: this only reads the header, and a caller may be asking in order to pick one.
+  const { width, height } = typed(() => codec.probe(bytes, Infinity));
+  // Orientations 5 to 8 are the ones that turn the image on its side.
+  const sideways = format === 'jpeg' && readExifOrientation(bytes) >= 5;
+  return sideways ? { width: height, height: width } : { width, height };
 }
 
 /**
@@ -185,11 +203,16 @@ export async function decode(bytes: Uint8Array, opts: DecodeOptions = {}): Promi
   // validates second is a one-line denial of service against anyone who opens an
   // attachment folder. Measured on the DECLARED size, never on the result -- a guard
   // applied after maxLongEdge shrank the image would let the hostile header through.
-  const { width, height } = codec.probe(bytes);
   const maxPixels = opts.maxPixels ?? DEFAULT_MAX_PIXELS;
+  const { width, height } = typed(() => codec.probe(bytes, maxPixels));
   if (width * height > maxPixels) throw new ImageTooLargeError(width, height, maxPixels);
 
-  const image = await codec.decode(bytes, opts.hintMaxLongEdge);
+  let image: RawImage;
+  try {
+    image = await codec.decode(bytes, opts.hintMaxLongEdge, maxPixels);
+  } catch (cause) {
+    throw asCorrupt(cause);
+  }
   // The seam assertValidImage was written for. No codec here can currently fail it --
   // each validates its own header, and a 0-width BMP throws CORRUPT_IMAGE long before
   // this line -- so it is deliberately an unreachable assertion today. It stays because
@@ -309,6 +332,22 @@ function applyOrientation(image: RawImage, orientation: number): RawImage {
       return rotate90(image, 270);
     default:
       return image;
+  }
+}
+
+/**
+ * A header can point anywhere, and reading there makes a DataView throw a RangeError. The
+ * contract is that a damaged file throws an SImgError, so the seam converts it.
+ */
+function asCorrupt(cause: unknown): SImgError {
+  return cause instanceof SImgError ? cause : new CorruptImageError(`Could not read the image: ${message(cause)}`, { cause });
+}
+
+function typed<T>(read: () => T): T {
+  try {
+    return read();
+  } catch (cause) {
+    throw asCorrupt(cause);
   }
 }
 

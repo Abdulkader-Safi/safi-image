@@ -47,6 +47,9 @@ const Photometric = {
   Palette: 3,
 } as const;
 
+/** RGBA plus a few extra channels, which are skipped. */
+const MAX_SAMPLES = 8;
+
 /** Byte width of each IFD field type, indexed by the type code. */
 const TYPE_SIZE = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8];
 
@@ -56,10 +59,10 @@ export interface TiffEncodeOptions {
 }
 
 /** Read the size from IFD0 without decoding the strips. */
-export function probeTiff(bytes: Uint8Array): { width: number; height: number } {
+export function probeTiff(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): { width: number; height: number } {
   const { reader, ifd } = openTiff(bytes);
   const dir = readIfd(reader, ifd);
-  const { width, height } = readSize(reader, dir);
+  const { width, height } = readSize(reader, dir, maxPixels);
   return { width, height };
 }
 
@@ -69,7 +72,7 @@ export function probeTiff(bytes: Uint8Array): { width: number; height: number } 
  * @throws {UnsupportedFormatError} for tiled, BigTIFF, JPEG-in-TIFF or CCITT files
  * @throws {CorruptImageError} for a malformed or truncated file
  */
-export function decodeTiff(bytes: Uint8Array): RawImage {
+export function decodeTiff(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): RawImage {
   const { reader, ifd } = openTiff(bytes);
   // First IFD only. A multi-page TIFF decodes page 0 with no error, same reasoning as an
   // animated GIF: page 0 beats refusing the file.
@@ -79,7 +82,7 @@ export function decodeTiff(bytes: Uint8Array): RawImage {
     throw new UnsupportedFormatError(bytes, 'Tiled TIFF is not supported; only strip-based TIFF is.');
   }
 
-  const { width, height } = readSize(reader, dir);
+  const { width, height } = readSize(reader, dir, maxPixels);
   const compression = value(reader, dir, Tag.Compression) ?? Compression.None;
   checkCompression(bytes, compression);
 
@@ -87,6 +90,11 @@ export function decodeTiff(bytes: Uint8Array): RawImage {
   const bits = values(reader, dir, Tag.BitsPerSample);
   const bitsPerSample = bits.length > 0 ? bits[0]! : 1;
   const photometric = value(reader, dir, Tag.Photometric) ?? Photometric.BlackIsZero;
+
+  // Multiplied into the row size, so an unchecked 65535 turns a legal 1000x1000 into 65 GB.
+  if (samplesPerPixel < 1 || samplesPerPixel > MAX_SAMPLES) {
+    throw new UnsupportedFormatError(bytes, `TIFF with ${samplesPerPixel} samples per pixel is not supported.`);
+  }
 
   for (const b of bits) {
     if (b !== bitsPerSample) {
@@ -242,7 +250,7 @@ function values(reader: Reader, dir: Map<number, Entry>, tag: number): number[] 
   return Array.from({ length: entry.count }, (_, i) => field(reader, entry, i));
 }
 
-function readSize(reader: Reader, dir: Map<number, Entry>): { width: number; height: number } {
+function readSize(reader: Reader, dir: Map<number, Entry>, maxPixels: number): { width: number; height: number } {
   const width = value(reader, dir, Tag.ImageWidth);
   const height = value(reader, dir, Tag.ImageLength);
 
@@ -253,8 +261,8 @@ function readSize(reader: Reader, dir: Map<number, Entry>): { width: number; hei
     throw new CorruptImageError(`TIFF declares an invalid size: ${width}x${height}.`);
   }
   // Before allocation: the tags are four bytes each and can ask for anything.
-  if (width * height > DEFAULT_MAX_PIXELS) {
-    throw new ImageTooLargeError(width, height, DEFAULT_MAX_PIXELS);
+  if (width * height > maxPixels) {
+    throw new ImageTooLargeError(width, height, maxPixels);
   }
   return { width, height };
 }
@@ -342,7 +350,11 @@ function readStrips(
         ? decompressLzw(raw, expected)
         : compression === Compression.PackBits
           ? decompressPackBits(raw, expected)
-          : raw.subarray(0, expected);
+          : predictor === 2
+            ? // A copy, because unpredict works in place and `raw` is the caller's own file.
+              // Not slice(): on a Node Buffer that still shares the memory.
+              new Uint8Array(raw.subarray(0, expected))
+            : raw.subarray(0, expected);
 
     if (strip.length < expected) {
       throw new CorruptImageError(`TIFF strip ${i} decoded ${strip.length} of ${expected} bytes.`);
@@ -350,7 +362,7 @@ function readStrips(
 
     // Horizontal differencing is per strip and per row, so it has to be undone here rather
     // than over the assembled buffer.
-    if (predictor === 2) unpredict(strip, width, rows, samplesPerPixel, bitsPerSample, bytesPerRow);
+    if (predictor === 2) unpredict(strip, width, rows, samplesPerPixel, bitsPerSample, bytesPerRow, reader);
 
     out.set(strip.subarray(0, Math.min(expected, out.length - written)), written);
     written += expected;
@@ -375,11 +387,23 @@ function unpredict(
   samplesPerPixel: number,
   bitsPerSample: number,
   bytesPerRow: number,
+  { bytes, le }: Reader,
 ): void {
+  if (bitsPerSample === 16) {
+    // Whole samples in the file's byte order, so the carry crosses from low byte to high.
+    const view = new DataView(strip.buffer, strip.byteOffset, strip.byteLength);
+    for (let row = 0; row < rows; row++) {
+      const start = row * bytesPerRow;
+      for (let i = samplesPerPixel; i < width * samplesPerPixel; i++) {
+        const left = view.getUint16(start + (i - samplesPerPixel) * 2, le);
+        view.setUint16(start + i * 2, view.getUint16(start + i * 2, le) + left, le);
+      }
+    }
+    return;
+  }
   if (bitsPerSample !== 8) {
-    // Differencing is only defined for whole samples; at other depths libtiff does not
-    // emit it, and guessing here would corrupt rather than help.
-    throw new CorruptImageError(`TIFF predictor 2 with ${bitsPerSample} bits per sample is not supported.`);
+    // Differencing is only defined for whole samples, so guessing would corrupt.
+    throw new UnsupportedFormatError(bytes, `TIFF predictor 2 with ${bitsPerSample} bits per sample is not supported.`);
   }
 
   for (let row = 0; row < rows; row++) {
@@ -699,14 +723,14 @@ function writeTiff(image: RawImage, compression: 'none' | 'lzw'): Uint8Array {
 
   // Tags must appear in ascending order, which the spec requires and some readers enforce.
   const tags: [number, number, number][] = [
-    [Tag.ImageWidth, 3, width],
-    [Tag.ImageLength, 3, height],
+    [Tag.ImageWidth, 4, width], // LONG: a SHORT wraps past 65535
+    [Tag.ImageLength, 4, height],
     [Tag.BitsPerSample, 3, 8], // count > 1: patched to an offset below
     [Tag.Compression, 3, compression === 'lzw' ? Compression.Lzw : Compression.None],
     [Tag.Photometric, 3, Photometric.Rgb],
     [Tag.StripOffsets, 4, 0], // patched once the layout is known
     [Tag.SamplesPerPixel, 3, samplesPerPixel],
-    [Tag.RowsPerStrip, 3, height], // one strip
+    [Tag.RowsPerStrip, 4, height], // one strip
     [Tag.StripByteCounts, 4, strip.length],
   ];
   if (alpha) tags.push([Tag.ExtraSamples, 3, 2]); // unassociated: non-premultiplied
@@ -771,7 +795,18 @@ function compressLzw(input: Uint8Array): Uint8Array {
   const CLEAR = 256;
   const EOI = 257;
 
-  const out: number[] = [];
+  // Typed and grown by hand. A number[] costs several times the memory of the bytes it
+  // holds, and V8 refuses to grow one past roughly 112 million entries.
+  let out = new Uint8Array(65536);
+  let length = 0;
+  const push = (byte: number): void => {
+    if (length === out.length) {
+      const grown = new Uint8Array(out.length * 2);
+      grown.set(out);
+      out = grown;
+    }
+    out[length++] = byte;
+  };
   let buffer = 0;
   let bits = 0;
   let codeSize = 9;
@@ -781,7 +816,7 @@ function compressLzw(input: Uint8Array): Uint8Array {
     buffer = (buffer << codeSize) | code;
     bits += codeSize;
     while (bits >= 8) {
-      out.push((buffer >> (bits - 8)) & 0xff);
+      push((buffer >> (bits - 8)) & 0xff);
       bits -= 8;
     }
   };
@@ -794,8 +829,8 @@ function compressLzw(input: Uint8Array): Uint8Array {
 
   if (input.length === 0) {
     emit(EOI);
-    if (bits > 0) out.push((buffer << (8 - bits)) & 0xff);
-    return new Uint8Array(out);
+    if (bits > 0) push((buffer << (8 - bits)) & 0xff);
+    return out.slice(0, length);
   }
 
   let current = input[0]!;
@@ -841,7 +876,7 @@ function compressLzw(input: Uint8Array): Uint8Array {
   // Worth contrasting with the GIF encoder, where the identical omission broke 9 of 120
   // sizes outright: GIF sub-blocks carry no uncompressed length, so its decoder has to read
   // to the terminator and every trailing bit matters.
-  if (bits > 0) out.push((buffer << (8 - bits)) & 0xff);
+  if (bits > 0) push((buffer << (8 - bits)) & 0xff);
 
-  return new Uint8Array(out);
+  return out.slice(0, length);
 }

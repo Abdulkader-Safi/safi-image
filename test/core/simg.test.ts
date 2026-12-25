@@ -412,3 +412,31 @@ test('the chain and a hand-written spec produce byte-identical output', async ()
   const fromChain = await SImg.fromBuffer(photo()).crop(spec.crop!).rotate(15).toFormat('png').toBuffer();
   assert.deepEqual(fromSpec, fromChain);
 });
+
+test('a stored spec with a bad flip or a bad nested background names the field', () => {
+  const bad: [unknown, RegExp][] = [
+    [{ flip: null }, /pipeline\.flip/],
+    [{ flip: { horizontal: 'yes' } }, /pipeline\.flip\.horizontal/],
+    [{ rotate: { angle: 10, background: 'white' } }, /pipeline\.rotate\.background/],
+    [{ resize: { width: 5, height: 5, background: [1, 2, 3] } }, /pipeline\.resize\.background/],
+  ];
+  for (const [spec, message] of bad) {
+    assert.throws(() => SImg.pipeline(spec as PipelineSpec), { name: 'InvalidOptionError', message });
+  }
+});
+
+test('changing a pipeline during a run does not change that run', async () => {
+  const p = SImg.pipeline().maxLongEdge(20).toFormat('png');
+  const running = p.run(photo());
+  p.maxLongEdge(10);
+  const out = await decode(await running);
+  assert.equal(Math.max(out.width, out.height), 20);
+});
+
+test('nested stages are not shared with the caller, in or out', () => {
+  const spec: PipelineSpec = { crop: { x: 0, y: 0, width: 10, height: 10 } };
+  const p = SImg.pipeline(spec);
+  spec.crop!.width = 99;
+  p.toJSON().crop!.width = 98;
+  assert.equal(p.toJSON().crop!.width, 10);
+});

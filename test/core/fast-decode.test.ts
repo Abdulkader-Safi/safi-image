@@ -224,13 +224,18 @@ test('probe reports real dimensions for every format', async () => {
   }
 });
 
-test('probe reads the stored dimensions, before orientation', async () => {
-  // A real trap, and the reason this is documented rather than "fixed": decode() applies
-  // EXIF orientation and probe() does not, so a rotated photo's probe is transposed
-  // relative to its decode. Scaling is a ratio, so it comes out right either way -- but
-  // only because both edges scale by the same factor. Pinned so the asymmetry is deliberate.
-  assert.deepEqual(probe(read('exif/orient-6.jpg')), { width: 24, height: 16 }, 'as stored');
-  assert.deepEqual(dims(await decode(read('exif/orient-6.jpg'))), [16, 24], 'as displayed');
+test('probe reports the size decode returns, with orientation applied', async () => {
+  // The README maps a preview crop back with probe().width / preview.width. Report the
+  // stored size instead and that divides a width by a height on every portrait phone photo.
+  for (let o = 1; o <= 8; o++) {
+    const bytes = read(`exif/orient-${o}.jpg`);
+    const { width, height } = probe(bytes);
+    assert.deepEqual([width, height], dims(await decode(bytes)), `orientation ${o}`);
+  }
+
+  const portrait = read('exif/orient-6.jpg');
+  const preview = await decode(portrait, { hintMaxLongEdge: 12 });
+  assert.equal(probe(portrait).width / preview.width, probe(portrait).height / preview.height);
 });
 
 test('probe does not allocate a pixel buffer', () => {
