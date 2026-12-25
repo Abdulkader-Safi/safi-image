@@ -151,6 +151,9 @@ export async function preload(format: Format): Promise<void> {
  * twice or assuming a scale factor -- and assuming is how you get a crop that is off by
  * 1.6x, because JPEG's DCT scaling only does powers of two.
  *
+ * The size decode() will return, so with EXIF orientation applied: a phone photo stored
+ * 4000x3000 and tagged "rotate 90" probes as 3000x4000.
+ *
  * Microseconds: it parses a header and allocates no pixel buffer.
  *
  * @throws {UnsupportedFormatError} nothing matched, or the format has no codec
@@ -161,7 +164,10 @@ export function probe(bytes: Uint8Array): { width: number; height: number } {
   const codec = format === undefined ? undefined : CODECS[format];
   if (codec === undefined) throw new UnsupportedFormatError(bytes);
   // No cap: this only reads the header, and a caller may be asking in order to pick one.
-  return codec.probe(bytes, Infinity);
+  const { width, height } = codec.probe(bytes, Infinity);
+  // Orientations 5 to 8 are the ones that turn the image on its side.
+  const sideways = format === 'jpeg' && readExifOrientation(bytes) >= 5;
+  return sideways ? { width: height, height: width } : { width, height };
 }
 
 /**

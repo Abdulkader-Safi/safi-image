@@ -87,10 +87,9 @@ what `probe()` is for ([decode.md](decode.md)).
 
 Worth considering: expose `probe(bytes)` publicly so the plugin can get real dimensions in
 microseconds. It is already there internally for the size guard. One export, no new code,
-removes a whole class of scaling bug. **Do it.** -- done, and note it reports STORED
-dimensions while `decode` applies EXIF orientation, so a rotated photo's probe is transposed
-relative to its decode. Scaling still comes out right because both edges scale by the same
-factor, but it is pinned as a test rather than left to be discovered.
+removes a whole class of scaling bug. **Do it.** -- done. It applies EXIF orientation, so it
+always agrees with `decode`. The first version reported the stored size, and
+`probe(bytes).width / preview.width` then divided a width by a height on portrait photos.
 
 ## maxLongEdge on decode vs the pipeline method
 
