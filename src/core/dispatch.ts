@@ -4,8 +4,7 @@
  *
  * Two views of one dispatch table. Everything format-specific lives in a codec; what
  * lives here is the part no codec can own -- the format sniff, the size guard, and the
- * EXIF orientation, which needs a codec's reader and a transform's writer and so belongs
- * to neither.
+ * EXIF orientation and colour profile, which a codec reads and something else applies.
  *
  * By the time a RawImage leaves decode(), the source format does not exist. That is what
  * makes format conversion fall out for free rather than being a feature.
@@ -13,12 +12,13 @@
 
 import { decodeBmp, encodeBmp, probeBmp, type BmpEncodeOptions } from './codecs/bmp.ts';
 import { decodeGif, encodeGif, probeGif, type GifEncodeOptions } from './codecs/gif.ts';
-import { decodeJpeg, encodeJpeg, probeJpeg, readExifOrientation, type JpegEncodeOptions } from './codecs/jpeg.ts';
-import { decodePng, encodePng, probePng } from './codecs/png.ts';
-import { decodeTiff, encodeTiff, probeTiff, type TiffEncodeOptions } from './codecs/tiff.ts';
-import { decodeWebp, encodeWebp, preloadWebp, probeWebp, type WebpEncodeOptions } from './codecs/webp.ts';
+import { decodeJpeg, encodeJpeg, probeJpeg, readExifOrientation, readJpegIcc, type JpegEncodeOptions } from './codecs/jpeg.ts';
+import { decodePng, encodePng, probePng, readPngIcc } from './codecs/png.ts';
+import { decodeTiff, encodeTiff, probeTiff, readTiffIcc, type TiffEncodeOptions } from './codecs/tiff.ts';
+import { decodeWebp, encodeWebp, preloadWebp, probeWebp, readWebpIcc, type WebpEncodeOptions } from './codecs/webp.ts';
 import { CorruptImageError, ImageTooLargeError, InvalidOptionError, SImgError, UnsupportedFormatError } from './errors.ts';
 import { sniff, type Format } from './formats.ts';
+import { convertToSrgb } from './icc.ts';
 import { assertValidImage, DEFAULT_MAX_PIXELS, type RawImage } from './image.ts';
 import { flip } from './transform/flip.ts';
 import { maxLongEdge as capLongEdge } from './transform/resize.ts';
@@ -85,6 +85,8 @@ interface Codec {
    * codec that ignores it is correct, just not fast.
    */
   decode(bytes: Uint8Array, hint: number | undefined, maxPixels: number): RawImage | Promise<RawImage>;
+  /** The embedded colour profile, for the formats that carry one. */
+  icc?(bytes: Uint8Array): Uint8Array | undefined;
   encode(image: RawImage, opts: never): Uint8Array | Promise<Uint8Array>;
   /**
    * Every option this format understands. The types above already say this, and say it
@@ -106,12 +108,13 @@ const CODECS: Partial<Record<Format, Codec>> = {
   // No options at all, which is the point: `quality` on a lossless format is a lie the
   // compiler catches and this catches again. A silently-ignored option is worse than an
   // error, because the user sees a slider move and the file not change.
-  png: { probe: probePng, decode: decodePng, encode: encodePng, options: [] },
+  png: { probe: probePng, decode: decodePng, icc: readPngIcc, encode: encodePng, options: [] },
   jpeg: {
     // The only codec that can act on the hint, and the format the plugin sees most.
     probe: probeJpeg,
     decode: (bytes, hint, maxPixels) =>
       decodeJpeg(bytes, hint === undefined ? { maxPixels } : { hintMaxLongEdge: hint, maxPixels }),
+    icc: readJpegIcc,
     encode: encodeJpeg,
     options: ['quality', 'background'],
   },
@@ -125,11 +128,12 @@ const CODECS: Partial<Record<Format, Codec>> = {
   tiff: {
     probe: probeTiff,
     decode: (bytes, _hint, maxPixels) => decodeTiff(bytes, maxPixels),
+    icc: readTiffIcc,
     encode: encodeTiff,
     options: ['compression'],
   },
   // No `background`: WebP has real alpha, so there is nothing to composite onto.
-  webp: { probe: probeWebp, decode: decodeWebp, encode: encodeWebp, options: ['quality', 'lossless'] },
+  webp: { probe: probeWebp, decode: decodeWebp, icc: readWebpIcc, encode: encodeWebp, options: ['quality', 'lossless'] },
 };
 
 /**
@@ -171,7 +175,7 @@ export function probe(bytes: Uint8Array): { width: number; height: number } {
 }
 
 /**
- * Bytes in, RGBA out. Sniffs the format, guards the size, dispatches to a codec.
+ * Bytes in, sRGB RGBA out. Sniffs the format, guards the size, dispatches to a codec.
  *
  * Async because WebP's codec arrives via dynamic import (features/api-surface.md, Q3):
  * async everywhere beats a sync/async split that leaks the WebP special case into every
@@ -240,14 +244,19 @@ export async function decode(bytes: Uint8Array, opts: DecodeOptions = {}): Promi
   // It also makes the contract simple: never over the hint, for any format. JPEG's
   // power-of-two granularity means "at or under", never over -- a 4000px source hinted at
   // 1600 comes back at 1000, because 2000 would be more than was asked for.
-  return opts.hintMaxLongEdge === undefined ? oriented : capLongEdge(oriented, opts.hintMaxLongEdge);
+  const capped = opts.hintMaxLongEdge === undefined ? oriented : capLongEdge(oriented, opts.hintMaxLongEdge);
+
+  // Last, so a preview converts only the pixels it kept. In place: nobody else has this buffer.
+  const profile = codec.icc?.(bytes);
+  if (profile !== undefined) convertToSrgb(capped, profile);
+  return capped;
 }
 
 /**
  * RawImage in, bytes out. The mirror of decode().
  *
  * Writes no EXIF, no GPS, no ICC, always. There is nothing to preserve: decode already
- * dropped the metadata and baked the orientation into the pixels. Carrying the tag
+ * dropped the metadata and baked the orientation and colour profile into the pixels. Carrying the tag
  * forward would double-rotate. See features/strip-metadata.md.
  *
  * @throws {UnsupportedFormatError} the format has no encoder

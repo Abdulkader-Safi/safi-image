@@ -74,6 +74,29 @@ export function probePng(bytes: Uint8Array): { width: number; height: number } {
   return { width, height };
 }
 
+/** Matrix profiles are a few KB. Anything near this is lookup tables, which we ignore. */
+const MAX_ICC = 1 << 20;
+
+/** The embedded ICC profile, if there is one. Reads it only: decode() does the converting. */
+export function readPngIcc(bytes: Uint8Array): Uint8Array | undefined {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // iCCP has to come before the pixels.
+  for (let at = 8; at + 12 <= bytes.length; at += 12 + view.getUint32(at)) {
+    const type = readType(bytes, at + 4);
+    if (type === 'IDAT') return undefined;
+    if (type !== 'iCCP') continue;
+
+    // A name, its terminating zero, one byte for the compression method, then the stream.
+    const data = bytes.subarray(at + 8, at + 8 + view.getUint32(at));
+    try {
+      return inflateSync(data.subarray(data.indexOf(0) + 2), { maxOutputLength: MAX_ICC });
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 /** Decode a PNG to RGBA. */
 export function decodePng(bytes: Uint8Array): RawImage {
   const header = readHeader(bytes);
@@ -212,7 +235,7 @@ function readChunks(bytes: Uint8Array, header: Header): Chunks {
         // Anything after IEND is junk (appended thumbnails, a bad exporter). Ignore it.
         return finishChunks(out, header);
       default:
-        break; // ancillary: gAMA, pHYs, tEXt, iCCP... all metadata, all dropped
+        break; // ancillary: gAMA, pHYs, tEXt... all metadata, all dropped. iCCP: see readPngIcc
     }
     at = end;
   }

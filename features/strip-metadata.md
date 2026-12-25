@@ -101,9 +101,8 @@ capture date vanished. Neither is a v1 concern, and the second is arguably a fea
   but they exist and they are the ones everybody gets wrong because they cannot be tested by
   looking at a photo of a landscape. Fixture all 8 values. There is a standard test-image
   set for exactly this; use it.
-- **ICC-tagged wide-gamut photos** (Display P3 from a modern iPhone). Dropping the profile
-  means the numbers get reinterpreted as sRGB and saturated colours shift visibly. This is a
-  real, if niche, quality loss and it is inherent to not being colour-managed. Document it.
+- **ICC-tagged wide-gamut photos** (Display P3 from a modern iPhone). Decode converts them to
+  sRGB before the profile goes, so the colours hold. See [colour-profiles.md](colour-profiles.md).
 
 ## Acceptance
 

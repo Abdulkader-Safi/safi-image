@@ -140,6 +140,27 @@ export function readExifOrientation(bytes: Uint8Array): number {
   return app1 === undefined ? 1 : (readOrientationTag(bytes, app1) ?? 1);
 }
 
+/**
+ * The embedded ICC profile, if there is one. Reads it only: decode() does the converting,
+ * for the same reason it applies the orientation.
+ *
+ * A segment holds 64 KB, so a big profile is split over several, each opening with its
+ * number and the total. An incomplete set is treated as no profile.
+ */
+export function readJpegIcc(bytes: Uint8Array): Uint8Array | undefined {
+  const parts = segments(bytes, Marker.APP0 + 2, 'ICC_PROFILE\0').sort((a, b) => bytes[a.at]! - bytes[b.at]!);
+  if (parts.length === 0 || parts.some((p, i) => bytes[p.at] !== i + 1 || bytes[p.at + 1] !== parts.length)) {
+    return undefined;
+  }
+  const profile = new Uint8Array(parts.reduce((sum, p) => sum + p.end - p.at - 2, 0));
+  let to = 0;
+  for (const p of parts) {
+    profile.set(bytes.subarray(p.at + 2, p.end), to);
+    to += p.end - p.at - 2;
+  }
+  return profile;
+}
+
 // --- markers -------------------------------------------------------------------------
 
 interface Component {
@@ -1273,24 +1294,36 @@ function cmykToRgba(components: Component[], adobeTransform: number, image: RawI
 
 // --- EXIF ----------------------------------------------------------------------------
 
-/** Find the APP1 payload that starts with "Exif\0\0", and return the TIFF header offset. */
-function findExif(bytes: Uint8Array): number | undefined {
-  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== Marker.SOI) return undefined;
+/** Payload ranges of every `marker` segment before the first scan that opens with `name`. */
+function segments(bytes: Uint8Array, marker: number, name: string): { at: number; end: number }[] {
+  const found: { at: number; end: number }[] = [];
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== Marker.SOI) return found;
 
   let at = 2;
   while (at + 4 <= bytes.length && bytes[at] === 0xff) {
-    const marker = bytes[at + 1]!;
-    if (marker === Marker.SOS || marker === Marker.EOI) return undefined;
+    const code = bytes[at + 1]!;
+    if (code === 0xff) {
+      at++; // a fill byte before the marker
+      continue;
+    }
+    if (code === Marker.SOS || code === Marker.EOI) break;
 
     const length = readU16(bytes, at + 2);
-    if (length < 2 || at + 2 + length > bytes.length) return undefined;
+    const end = at + 2 + length;
+    if (length < 2 || end > bytes.length) break;
 
-    if (marker === Marker.APP1 && String.fromCharCode(...bytes.subarray(at + 4, at + 10)) === 'Exif\0\0') {
-      return at + 10;
+    const payload = at + 4 + name.length;
+    if (code === marker && payload <= end && String.fromCharCode(...bytes.subarray(at + 4, payload)) === name) {
+      found.push({ at: payload, end });
     }
-    at += 2 + length;
+    at = end;
   }
-  return undefined;
+  return found;
+}
+
+/** Find the APP1 payload that starts with "Exif\0\0", and return the TIFF header offset. */
+function findExif(bytes: Uint8Array): number | undefined {
+  return segments(bytes, Marker.APP1, 'Exif\0\0')[0]?.at;
 }
 
 /**

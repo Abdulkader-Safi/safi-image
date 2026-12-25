@@ -61,6 +61,15 @@ export function probeWebp(bytes: Uint8Array): { width: number; height: number } 
   throw new CorruptImageError(`Unknown WebP chunk: "${chunk}".`);
 }
 
+/** The embedded ICC profile, if there is one. Reads it only: decode() does the converting. */
+export function readWebpIcc(bytes: Uint8Array): Uint8Array | undefined {
+  // Only the extended layout can hold one, and ICCP has to be the chunk right after VP8X.
+  const at = 30;
+  if (bytes.length < at + 8 || fourcc(bytes, 12) !== 'VP8X' || fourcc(bytes, at) !== 'ICCP') return undefined;
+  const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(at + 4, true);
+  return bytes.subarray(at + 8, at + 8 + size);
+}
+
 /** Simple lossy. Dimensions are 14 bits each, after a 3-byte tag and a 3-byte start code. */
 function readVp8(bytes: Uint8Array, at: number): { width: number; height: number } {
   if (bytes.length < at + 10) throw new CorruptImageError('WebP VP8 frame header is truncated.');

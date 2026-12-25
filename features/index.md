@@ -50,6 +50,7 @@ the list is sorted so each item's dependencies are already ticked above it.
 - [x] [codec-bmp.md](codec-bmp.md) — BMP read and write.
 - [x] [codec-gif.md](codec-gif.md) — GIF read and write, static frames, quantisation.
 - [x] [codec-tiff.md](codec-tiff.md) — TIFF read and write, uncompressed and LZW.
+- [x] [colour-profiles.md](colour-profiles.md): convert embedded RGB profiles to sRGB on decode.
 - [x] [strip-metadata.md](strip-metadata.md) — EXIF, GPS and ICC removal, per codec.
 - [x] [format-quality.md](format-quality.md) — `toFormat()` and the quality option.
 

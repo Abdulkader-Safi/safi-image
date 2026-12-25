@@ -26,6 +26,7 @@ const Tag = {
   Predictor: 317,
   ExtraSamples: 338,
   SampleFormat: 339,
+  IccProfile: 34675,
 } as const;
 
 const Compression = {
@@ -64,6 +65,13 @@ export function probeTiff(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): { 
   const dir = readIfd(reader, ifd);
   const { width, height } = readSize(reader, dir, maxPixels);
   return { width, height };
+}
+
+/** The embedded ICC profile, if there is one. Reads it only: decode() does the converting. */
+export function readTiffIcc(bytes: Uint8Array): Uint8Array | undefined {
+  const { reader, ifd } = openTiff(bytes);
+  const entry = readIfd(reader, ifd).get(Tag.IccProfile);
+  return entry === undefined ? undefined : bytes.subarray(entry.at, entry.at + entry.count);
 }
 
 /**
