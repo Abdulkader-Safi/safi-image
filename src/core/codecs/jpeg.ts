@@ -239,6 +239,8 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, maxPixels: number, hi
       case Marker.SOF0:
       case Marker.SOF1:
       case Marker.SOF2:
+        // A second one would allocate every plane again and reset the scan checks.
+        if (frame !== undefined) throw new CorruptImageError('JPEG has more than one frame header.');
         frame = readSof(bytes, body, end, marker === Marker.SOF2, maxPixels);
         if (headerOnly) return frame;
         // Here and not in readSof, so that a probe allocates nothing.

@@ -259,6 +259,16 @@ test('refuses a progressive JPEG with an absurd number of scans', () => {
   assert.throws(() => decodeJpeg(new Uint8Array([...file, ...end])), /more than 500 progressive scans/);
 });
 
+test('rejects a second frame header', () => {
+  for (const name of ['s420', 'prog-s420']) {
+    const bytes = jpg(name);
+    const at = scansOf(bytes)[0]!;
+    // Everything before the first scan, minus SOI, holds the tables and the frame header.
+    const bad = Buffer.concat([bytes.subarray(0, at), bytes.subarray(2)]);
+    assert.throws(() => decodeJpeg(new Uint8Array(bad)), /more than one frame header/, name);
+  }
+});
+
 test('rejects a scan that names no components', () => {
   const bytes = jpg('s420');
   const at = scansOf(bytes)[0]!;
