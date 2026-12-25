@@ -57,6 +57,8 @@ function matchesReference(name: string, actual: Uint8ClampedArray, width: number
 /** Every fixture that must decode, and the trap it exists to catch. */
 const CASES: readonly (readonly [name: string, width: number, height: number, why: string])[] = [
   ['s420', 32, 32, '4:2:0, the overwhelmingly common case'],
+  ['ycck', 24, 16, 'Adobe YCCK: CMY is the complement of the converted RGB'],
+  ['rgb', 24, 16, 'Adobe RGB: no colour transform at all'],
   ['s422', 32, 32, '4:2:2, horizontal-only subsampling'],
   ['s444', 32, 32, '4:4:4, no subsampling'],
   ['odd-17x13', 17, 13, 'dimensions off the MCU boundary'],
@@ -519,3 +521,15 @@ function withOrientation(src: Uint8Array, orientation: number, bigEndian = false
   out.set(src.subarray(2), 6 + payload.length);
   return out;
 }
+
+test('a scan cut short by a marker throws instead of decoding to a grey half-image', () => {
+  const src = jpg('photo');
+  const cut = new Uint8Array([...src.subarray(0, Math.floor(src.length * 0.6)), 0xff, 0xd9]);
+  assert.throws(() => decodeJpeg(cut), CorruptImageError);
+});
+
+test('stray bytes between the scan and the next marker are skipped, as libjpeg does', () => {
+  const src = jpg('photo');
+  const padded = new Uint8Array([...src.subarray(0, -2), 0, 0, 0xff, 0xd9]);
+  matchesReference('photo', decodeJpeg(padded).data, 40);
+});

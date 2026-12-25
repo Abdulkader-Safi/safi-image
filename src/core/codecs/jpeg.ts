@@ -95,7 +95,8 @@ export function decodeJpeg(bytes: Uint8Array, options: JpegDecodeOptions = {}): 
   if (components.length === 1) {
     greyToRgba(components[0]!.pixels!, image);
   } else if (components.length === 3) {
-    ycbcrToRgba(components, image);
+    if (isRgb(frame)) rgbToRgba(components, image);
+    else ycbcrToRgba(components, image);
   } else {
     // 4 components: CMYK or YCCK, from print workflows, and usually Adobe-inverted.
     // Converted naively and without colour management, per the spec -- a wrong-ish colour
@@ -172,8 +173,10 @@ interface Frame {
   mcusPerLine: number;
   mcusPerColumn: number;
   components: Component[];
-  /** From an Adobe APP14 marker: 0 = CMYK/RGB, 1 = YCbCr, 2 = YCCK. */
+  /** From an Adobe APP14 marker: 0 = CMYK/RGB, 1 = YCbCr, 2 = YCCK. -1 without one. */
   adobeTransform: number;
+  /** A JFIF file is YCbCr by definition, whatever else it says. */
+  jfif: boolean;
 }
 
 /**
@@ -192,6 +195,7 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame
   let frame: Frame | undefined;
   let restartInterval = 0;
   let adobeTransform = -1;
+  let jfif = false;
   /** Which components a scan has actually covered, so a file missing one is caught. */
   const scanned = new Set<number>();
 
@@ -225,7 +229,7 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame
       case Marker.SOF0:
       case Marker.SOF1:
       case Marker.SOF2:
-        frame = readSof(bytes, body, end, marker === Marker.SOF2, adobeTransform);
+        frame = readSof(bytes, body, end, marker === Marker.SOF2);
         if (headerOnly) return frame;
         if (frame.progressive) {
           throw new UnsupportedFormatError(
@@ -247,11 +251,14 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame
         restartInterval = readU16(bytes, body);
         break;
 
+      case Marker.APP0:
+        if (String.fromCharCode(...bytes.subarray(body, Math.min(end, body + 5))) === 'JFIF\0') jfif = true;
+        break;
+
       case Marker.APP0 + 14: // APP14
-        // "Adobe" then a version, flags, and the colour transform in the last byte.
-        if (length >= 13 && String.fromCharCode(...bytes.subarray(body, body + 5)) === 'Adobe') {
-          adobeTransform = bytes[body + 9]!;
-          if (frame !== undefined) frame.adobeTransform = adobeTransform;
+        // "Adobe", a 2-byte version, two 2-byte flag words, then the colour transform.
+        if (length >= 14 && String.fromCharCode(...bytes.subarray(body, body + 5)) === 'Adobe') {
+          adobeTransform = bytes[body + 11]!;
         }
         break;
 
@@ -262,6 +269,7 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame
         // own scan. Stopping at the first one decodes the luma and leaves both chroma
         // planes at zero -- a green image. Keep walking until EOI.
         at = readScan(bytes, body, end, frame, dcTables, acTables, restartInterval, scanned);
+        at = nextMarker(bytes, at);
         continue;
       }
 
@@ -274,6 +282,8 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame
 
   if (frame === undefined) throw new CorruptImageError('JPEG has no frame header.');
   if (scanned.size === 0) throw new CorruptImageError('JPEG has no scan data.');
+  frame.adobeTransform = adobeTransform;
+  frame.jfif = jfif;
 
   // Decided ONCE, here, before any block is transformed: every component must be scaled by
   // the same factor or the chroma planes stop lining up with the luma. Chosen from the
@@ -305,13 +315,26 @@ function readFrame(bytes: Uint8Array, headerOnly: boolean, hint?: number): Frame
   return frame;
 }
 
+/**
+ * Skip stray bytes between a finished scan and the next marker. Every pixel is already
+ * decoded by then, and libjpeg only warns about them.
+ */
+function nextMarker(bytes: Uint8Array, at: number): number {
+  for (; at < bytes.length; at++) {
+    const code = bytes[at + 1];
+    if (bytes[at] !== 0xff || code === undefined) continue;
+    const isMarker = code !== 0x00 && code !== 0xff && !(code >= 0xd0 && code <= 0xd7);
+    if (isMarker) return at;
+  }
+  return at;
+}
+
 /** SOF: dimensions, components, sampling factors. */
 function readSof(
   bytes: Uint8Array,
   body: number,
   end: number,
   progressive: boolean,
-  adobeTransform: number,
 ): Frame {
   if (body + 6 > end) throw new CorruptImageError('JPEG frame header is truncated.');
 
@@ -380,7 +403,7 @@ function readSof(
     c.coefficients = new Int16Array(c.blocksPerLineForMcu * c.blocksPerColumnForMcu * 64);
   }
 
-  return { width, height, progressive, maxH, maxV, mcusPerLine, mcusPerColumn, components, adobeTransform };
+  return { width, height, progressive, maxH, maxV, mcusPerLine, mcusPerColumn, components, adobeTransform: -1, jfif: false };
 }
 
 /** DQT: one or more quantisation tables, in zig-zag order. */
@@ -492,8 +515,6 @@ function buildHuffman(spec: HuffmanSpec): HuffmanTable {
 class BitReader {
   private buf = 0;
   private count = 0;
-  /** Set once a marker is met, so the caller can tell "scan ended" from "file ended". */
-  markerHit = false;
   at: number;
   private readonly bytes: Uint8Array;
 
@@ -535,7 +556,7 @@ class BitReader {
       if (this.at >= this.bytes.length) {
         throw new CorruptImageError('JPEG scan data ended mid-symbol: the file is truncated.');
       }
-      let byte = this.bytes[this.at++]!;
+      const byte = this.bytes[this.at++]!;
 
       if (byte === 0xff) {
         const next = this.bytes[this.at];
@@ -546,11 +567,10 @@ class BitReader {
           // than the MCU count claims.
           throw new CorruptImageError('JPEG hit a restart marker mid-symbol.');
         } else {
-          // Any other marker ends the scan. Real encoders pad the last byte, so a decoder
-          // that treats this as data reads a few bits of the EOI marker as coefficients.
-          this.markerHit = true;
-          this.at--;
-          byte = 0;
+          // Any other marker ends the scan, and a complete scan never asks for a bit past
+          // it. Feeding zeros instead would turn a cut-off file into a grey half-image that
+          // looks like a success and gets saved over the original.
+          throw new CorruptImageError('JPEG scan stops at a marker before its last block: the file is truncated.');
         }
       }
 
@@ -615,7 +635,6 @@ class BitReader {
   restart(): void {
     this.align();
     this.count = 0;
-    this.markerHit = false;
 
     const next = this.bytes[this.at + 1];
     if (this.bytes[this.at] !== 0xff || next === undefined || next < 0xd0 || next > 0xd7) {
@@ -999,6 +1018,24 @@ function ycbcrToRgba(components: Component[], image: RawImage): void {
   }
 }
 
+/** Is this 3-component file already RGB? The same rules, in the same order, as libjpeg. */
+function isRgb({ jfif, adobeTransform, components }: Frame): boolean {
+  if (jfif) return false;
+  if (adobeTransform >= 0) return adobeTransform === 0;
+  return String.fromCharCode(...components.map((c) => c.id)) === 'RGB';
+}
+
+function rgbToRgba(components: Component[], image: RawImage): void {
+  const [r, g, b] = [components[0]!.pixels!, components[1]!.pixels!, components[2]!.pixels!];
+  const { data } = image;
+  for (let i = 0, o = 0; i < r.length; i++, o += 4) {
+    data[o] = r[i]!;
+    data[o + 1] = g[i]!;
+    data[o + 2] = b[i]!;
+    data[o + 3] = 255;
+  }
+}
+
 function greyToRgba(y: Uint8ClampedArray, image: RawImage): void {
   const { data } = image;
   for (let i = 0, o = 0; i < y.length; i++, o += 4) {
@@ -1006,6 +1043,8 @@ function greyToRgba(y: Uint8ClampedArray, image: RawImage): void {
     data[o + 3] = 255;
   }
 }
+
+const clamp = (v: number): number => (v < 0 ? 0 : v > 255 ? 255 : v);
 
 /**
  * CMYK and YCCK, from print workflows. Converted naively and without colour management,
@@ -1026,13 +1065,13 @@ function cmykToRgba(components: Component[], adobeTransform: number, image: RawI
     let ye: number;
 
     if (adobeTransform === 2) {
-      // YCCK: the first three channels are YCbCr and convert as usual.
+      // YCCK: the first three channels convert to RGB as usual, and CMY is its complement.
       const luma = c0[i]!;
       const cb = c1[i]!;
       const cr = c2[i]!;
-      c = luma + CR_R[cr]!;
-      m = luma + ((CB_G[cb]! + CR_G[cr]!) >> SCALEBITS);
-      ye = luma + CB_B[cb]!;
+      c = 255 - clamp(luma + CR_R[cr]!);
+      m = 255 - clamp(luma + ((CB_G[cb]! + CR_G[cr]!) >> SCALEBITS));
+      ye = 255 - clamp(luma + CB_B[cb]!);
     } else {
       c = c0[i]!;
       m = c1[i]!;
